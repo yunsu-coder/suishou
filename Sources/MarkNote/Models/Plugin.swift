@@ -163,6 +163,8 @@ struct PluginTheme: Identifiable {
     let motion: ThemeMotion?
     /// 主题自带透明度（0 = 不透明）
     let glass: Double
+    /// 应用级体验层声明（如 "letterpress"）；nil = 仅换肤
+    let experience: String?
 }
 
 /// 主题字体资源：file 为包内相对路径，family 为 CoreText 家族名。
@@ -216,6 +218,8 @@ struct ThemeSpec: Codable {
     let motion: MotionSpec?
     /// 主题自带透明度（0 = 不透明，0…1）；缺省 0。
     let glass: Double?
+    /// 应用级体验层（如 "letterpress"）；未知值按 nil 处理
+    let experience: String?
 
     struct FontSpec: Codable {
         let file: String

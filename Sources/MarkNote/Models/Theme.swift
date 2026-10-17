@@ -149,6 +149,8 @@ struct AppAppearance {
     let glass: Double
     /// 启用中的插件主题 id（视图重建 token；无 = nil）
     let pluginThemeID: String?
+    /// 启用中的插件主题声明的应用级体验层（如 "letterpress"；无 = nil）
+    let pluginExperience: String?
 
     /// 取编辑器语法色（缺省 nil → 编辑器回落到内置配色）
     func mdColor(_ key: String) -> NSColor? { mdSyntax[key] }
@@ -300,7 +302,8 @@ private func resolveAppAppearance(base: Theme, plugin: PluginTheme?) -> AppAppea
             acc[item.key] = color
         },
         glass: plugin?.glass ?? 0,
-        pluginThemeID: plugin?.id
+        pluginThemeID: plugin?.id,
+        pluginExperience: plugin?.experience
     )
 }
 

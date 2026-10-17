@@ -432,7 +432,9 @@ struct EditorView: View {
             text: store.workingText,
             // 字体家族由主题决定；字号仍由用户滑杆控制。
             fontSize: CGFloat(editorFontSize),
-            fontFamily: appAppearance.codeFontFamily ?? "mono",
+            fontFamily: (appAppearance.pluginExperience == "letterpress" && !isCodeNote)
+                ? "songti"
+                : (appAppearance.codeFontFamily ?? "mono"),
             onChange: { new in store.textChanged(new) },
             onLineChange: { line, col in
                 currentLine = line
@@ -882,6 +884,25 @@ struct EditorView: View {
         if store.dirty {
             Text(_LL("● 未保存", "● Unsaved")).foregroundStyle(.orange)
                 .transition(.opacity)
+        } else if appAppearance.pluginExperience == "letterpress" {
+            HStack(spacing: 5) {
+                LetterpressSeal()
+                    .frame(width: 15, height: 15)
+                    .scaleEffect(stampVisible ? 1 : 1.35)
+                    .opacity(stampVisible ? 1 : 0)
+                Text(store.lastSavedAt.map {
+                    _L("落印 \($0.formatted(date: .omitted, time: .shortened))",
+                       "Sealed \($0.formatted(date: .omitted, time: .shortened))")
+                } ?? _L("落印", "Sealed"))
+                    .monospacedDigit()
+            }
+            .onAppear { stampVisible = true }
+            .onChange(of: store.lastSavedAt) { _, _ in
+                // 活字工坊：每次保存盖一次朱砂印（0.28s 落印；减少动态时直接出现）
+                if reduceMotion { stampVisible = true; return }
+                stampVisible = false
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) { stampVisible = true }
+            }
         } else if let t = store.lastSavedAt {
             HStack(spacing: 4) {
                 AnimatedCheckmark(progress: drawn ? 1.0 : 0.0)
@@ -905,6 +926,8 @@ struct EditorView: View {
     }
 
     @State private var drawn = true
+    /// 活字工坊：落印动画状态
+    @State private var stampVisible = true
 }
 
 /// 对勾描线（trim 动画；S 级动画 ③ 保存反馈）
@@ -927,6 +950,21 @@ struct AnimatedCheckmark: View {
                            control: CGPoint(x: rect.width * 0.62, y: rect.maxY * 0.95))
             return p
         }
+    }
+}
+
+/// 活字工坊：朱砂落印（保存反馈）
+struct LetterpressSeal: View {
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                .strokeBorder(Color(nsColor: appAppearance.accentNS).opacity(0.85), lineWidth: 1.1)
+            Text("印")
+                .font(.custom("Songti SC", size: 8.5).weight(.semibold))
+                .foregroundStyle(Color(nsColor: appAppearance.accentNS).opacity(0.9))
+        }
+        .rotationEffect(.degrees(-4))
+        .help(_L("保存落印", "Sealed on save"))
     }
 }
 

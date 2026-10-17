@@ -1,0 +1,25 @@
+{
+  "id": "theme-letterpress",
+  "name": "活字工坊",
+  "nameEn": "Letterpress",
+  "version": "1.0.0",
+  "kind": "theme",
+  "desc": "米纸、墨线与朱砂落印；克制的书写工作台，带校样纸预览与专属图标",
+  "descEn": "Restrained paper-and-ink writing theme with a type-case sidebar, proof-style preview and custom glyph icons",
+  "features": [
+    "亮色单主题：米纸、墨色与一枚朱砂落印",
+    "字盘侧栏与校样纸预览的体验层挂点",
+    "站酷小薇体标题 + JetBrains Mono 代码字体",
+    "透明墨线图标，默认尊重系统减少动态效果"
+  ],
+  "featuresEn": [
+    "Light-only paper/ink palette with one restrained vermilion seal",
+    "Experience hooks for a type-case sidebar and proof-style preview",
+    "ZCOOL XiaoWei display font + JetBrains Mono",
+    "Transparent ink glyph icons; reduced-motion aware"
+  ],
+  "author": "随手社区",
+  "main": "theme.json",
+  "minAppVersion": "2.1.0",
+  "icon": "textformat.abc"
+}

@@ -286,7 +286,9 @@ struct SidebarView: View {
         return HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.tertiary)
-            TextField(_L("搜索文件", "Search Files"), text: $store.searchQuery)
+            TextField(appAppearance.pluginExperience == "letterpress"
+                      ? _L("检索字盘与正文", "Search type case & text")
+                      : _L("搜索文件", "Search Files"), text: $store.searchQuery)
                 .textFieldStyle(.plain)
                 .font(.callout)
                 .onSubmit { store.filteredIndex.first.map { store.openNote($0.id) } }
@@ -343,10 +345,13 @@ struct SidebarView: View {
     private var viewTitleRow: some View {
         VStack(spacing: 6) {
             HStack(spacing: 6) {
-                Text(_LL("资源管理器", "Explorer"))
+                Text(appAppearance.pluginExperience == "letterpress"
+                     ? "TYPE CASE / 字盘"
+                     : _LL("资源管理器", "Explorer"))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
+                    .tracking(appAppearance.pluginExperience == "letterpress" ? 0.8 : 0)
                 Spacer()
                 Menu {
                     Button(_L("新建文件", "New Note")) { beginCreating("=root") }

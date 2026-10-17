@@ -1,0 +1,159 @@
+/* LETTERPRESS · 活字工坊：米纸、墨色与一枚朱砂印。
+   亮色单主题；纯色，无渐变。界面线条克制，把层次留给字与留白。 */
+:root,
+:root[data-theme="dawn"],
+:root[data-theme="night"] {
+  --bg: #F8F1E4;
+  --surface: #FCF7ED;
+  --text: #241E19;
+  --text-secondary: #6E6257;
+  --border: rgba(36, 30, 25, 0.14);
+  --border-strong: rgba(36, 30, 25, 0.28);
+  --accent: #A7372E;
+  --accent-ink: #8E2C24;
+  --accent-soft: rgba(167, 55, 46, 0.10);
+  --code-bg: #F0E5D5;
+  --code-border: rgba(36, 30, 25, 0.18);
+  --code-text: #241E19;
+  --note: #355F7B;
+  --note-bg: rgba(53, 95, 123, 0.10);
+  --tip: #3E6D4F;
+  --tip-bg: rgba(62, 109, 79, 0.10);
+  --warn: #83631F;
+  --warn-bg: rgba(177, 132, 62, 0.16);
+  --danger: #9D352B;
+  --danger-bg: rgba(157, 53, 43, 0.10);
+  --info: #355F7B;
+  --info-bg: rgba(53, 95, 123, 0.10);
+  --muted: #8B7D6D;
+  --hl-kw: #9D352B;
+  --hl-str: #3E6D4F;
+  --hl-num: #355F7B;
+  --hl-comment: #7F7468;
+  --hl-type: #47637C;
+  --hl-func: #83631F;
+  --hl-tag: #9D352B;
+  --hl-attr: #6E4E2B;
+}
+
+body {
+  background: var(--surface);
+  font-family: "Songti SC", "STSong", "Noto Serif CJK SC", serif;
+}
+
+.markdown-body {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 34px 42px 48px;
+  background: var(--bg);
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+}
+
+.markdown-body::before {
+  content: "LETTERPRESS / PROOF";
+  display: block;
+  margin-bottom: 18px;
+  color: var(--text-secondary);
+  font-family: "JetBrains Mono", "SF Mono", monospace;
+  font-size: 8px;
+  letter-spacing: 0.16em;
+}
+
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3,
+.markdown-body h4 {
+  font-family: "站酷小薇体", "Songti SC", serif;
+  font-weight: 400;
+  letter-spacing: 0.01em;
+}
+
+.markdown-body h1 {
+  padding-bottom: 0.45em;
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.markdown-body h2 {
+  margin-top: 1.65em;
+}
+
+.markdown-body blockquote {
+  border-left: 2px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--text-secondary);
+}
+
+.markdown-body hr {
+  border: 0;
+  border-top: 1px solid var(--border-strong);
+}
+
+.markdown-body ::selection {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.markdown-body code,
+.markdown-body pre,
+.codefile code {
+  font-family: "JetBrains Mono", "SF Mono", monospace !important;
+}
+
+.markdown-body pre {
+  border-color: var(--code-border);
+  box-shadow: none;
+}
+
+.markdown-body a,
+.footnote-ref a,
+.footnote-backref {
+  color: var(--accent-ink, var(--accent));
+}
+
+/* 标题与层级共用一个色系，避免主题变成彩色海报。 */
+:root {
+  --h1: #8E2C24;
+  --h2: #355F7B;
+  --h3: #5F735D;
+  --strong: #7A3D53;
+  --em: #83631F;
+  --hr: #D9C9B5;
+}
+
+/* 编辑器与预览共用的 Markdown 语法色。 */
+:root {
+  --md-h1: #8E2C24;
+  --md-h2: #355F7B;
+  --md-h3: #5F735D;
+  --md-bold: #7A3D53;
+  --md-italic: #6A3FA0;
+  --md-code: #83631F;
+  --md-link: #0C6F63;
+  --md-quote: #6E6257;
+  --md-math: #72503A;
+  --md-highlight: #7A3D6A;
+  --md-strike: #8C5B5B;
+  --md-insert: #3E6D4F;
+  --md-callout: #83631F;
+  --md-table-head: #4B4036;
+  --md-embed: #2E6574;
+  --md-kbd: #5A4D82;
+  --md-mention: #7A3D53;
+  --md-emoji: #6E6257;
+  --md-badge: #83601F;
+  --md-timeline: #3E6D4F;
+  --md-term: #72503A;
+  --md-mermaid: #5F735D;
+  --md-marker: #8B7D6D;
+  --md-url: #8B7D6D;
+  --md-list: #8E2C24;
+  --md-number: #355F7B;
+  --md-task: #3E6D4F;
+  --md-hr: #8F8170;
+  --md-table: #6E6257;
+  --md-fence: #7F7468;
+  --md-html: #7F7468;
+  --md-code-bg: #F0E5D5;
+  --md-highlight-bg: rgba(177, 132, 62, 0.16);
+}

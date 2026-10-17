@@ -207,7 +207,8 @@ final class PluginManager {
                                             icons: icons,
                                             easterEgg: egg,
                                             motion: motion,
-                                            glass: max(0, min(1, t.glass ?? 0))))
+                                            glass: max(0, min(1, t.glass ?? 0)),
+                                            experience: t.experience))
             }
         case .views:
             guard let items = try? JSONDecoder().decode([ViewSpec].self, from: Data(contentsOf: pkg.mainURL)) else { return }

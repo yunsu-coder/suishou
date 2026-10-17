@@ -1,0 +1,57 @@
+[
+  {
+    "id": "letterpress",
+    "name": "活字工坊",
+    "desc": "米纸、墨线与朱砂落印；克制的书写工作台，带字盘侧栏、校样纸预览与专属图标",
+    "reviewed": true,
+    "cssFile": "theme.css",
+    "displayFont": {
+      "file": "fonts/ZCOOLXiaoWei-Regular.ttf",
+      "family": "站酷小薇体",
+      "size": 18
+    },
+    "codeFont": {
+      "file": "fonts/JetBrainsMono.ttf",
+      "family": "JetBrains Mono",
+      "size": 13
+    },
+    "icons": {
+      "folder": "icons/folder-64.png",
+      "folder.open": "icons/folder.open-64.png",
+      "file.markdown": "icons/file.markdown-64.png",
+      "file.code": "icons/file.code-64.png",
+      "file.data": "icons/file.data-64.png",
+      "file.image": "icons/file.image-64.png",
+      "file.video": "icons/file.video-64.png",
+      "file.audio": "icons/file.audio-64.png",
+      "file.document": "icons/file.document-64.png",
+      "file.archive": "icons/file.archive-64.png",
+      "file.other": "icons/file.other-64.png",
+      "puzzlepiece.extension": "icons/plugin-64.png",
+      "shippingbox": "icons/plugin-64.png",
+      "gearshape": "icons/settings-64.png",
+      "sidebar.left": "icons/sidebar-64.png",
+      "magnifyingglass": "icons/search-64.png",
+      "sparkles": "icons/sparkle-64.png",
+      "clock.arrow.circlepath": "icons/branch-64.png",
+      "paw": "icons/paw-64.png"
+    },
+    "easterEgg": {
+      "trigger": "icon-click",
+      "clicks": 5,
+      "symbols": ["印", "稿", "✦"],
+      "message": "落印"
+    },
+    "motion": {
+      "iconBounce": true,
+      "tabSpring": true,
+      "durationMs": 220,
+      "respectReduceMotion": true
+    },
+    "glass": 0,
+    "auditVersion": 5,
+    "swatchHex": "#A7372E",
+    "experience": "letterpress",
+    "reviewedHash": "f6351bb7f4b636051c1d8edfcb511293449e96afae31cedd3578640efa7986bb"
+  }
+]
