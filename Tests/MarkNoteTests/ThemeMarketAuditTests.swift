@@ -154,6 +154,7 @@ final class ThemeMarketAuditTests: XCTestCase {
         XCTAssertEqual(Int(trimmed.size.height), 20, "高度裁到内容边界")
     }
 
+    @MainActor
     func testAtLeastOneThemePackageAlwaysEnabled() throws {
         let pm = PluginManager.shared
         let ids = ["theme-bubble-pop", "theme-sumi-paper"]
@@ -169,8 +170,19 @@ final class ThemeMarketAuditTests: XCTestCase {
             pm.scan(workspaceDir: nil)
         }
 
-        for id in ids { UserDefaults.standard.set(false, forKey: "pluginEnabled.\(id)") }
-        pm.scan(workspaceDir: nil)
+        let (_, workspace) = try TestEnv.makeStore()
+        defer { try? FileManager.default.removeItem(at: workspace) }
+        let fixtures = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("plugins-market", isDirectory: true)
+        let plugins = workspace.appendingPathComponent(".plugins", isDirectory: true)
+        try FileManager.default.createDirectory(at: plugins, withIntermediateDirectories: true)
+        for id in ids {
+            try FileManager.default.copyItem(at: fixtures.appendingPathComponent(id),
+                                             to: plugins.appendingPathComponent(id))
+            UserDefaults.standard.set(false, forKey: "pluginEnabled.\(id)")
+        }
+        pm.scan(workspaceDir: workspace)
         var enabled = pm.allPackages().filter { $0.kind == .theme && $0.enabled }
         XCTAssertFalse(enabled.isEmpty, "全部关闭时必须自动启用兜底主题包")
 

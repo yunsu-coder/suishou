@@ -2,23 +2,23 @@
   "id": "view-asset-grid",
   "name": "素材网格",
   "nameEn": "Asset Grid",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "kind": "views",
-  "desc": "侧栏里的素材面板：只看当前工作台 source/ 下的资源，显示引用计数、可搜索、可插入短引用；只读，不扫描别的工作台",
-  "descEn": "Sidebar asset panel for the current workspace only: reference counts, search, insert short refs. Read-only",
+  "desc": "浏览当前工作台的素材，按收藏、标签和采集批次筛选。支持多选插入、连续预览、引用追踪和灵感板。",
+  "descEn": "Browse workspace assets by favorite, tag or collection. Preview, insert, trace mentions and send selections to boards.",
   "features": [
-    "只读当前工作台 source/（不扫描、不聚合其他工作台）",
-    "引用计数只算本工作台，附「未被引用」筛选，便于清理",
-    "插入短引用 img/xxx.png 到光标处，或复制引用",
-    "颜色与字体全部取当前主题（四套主题自动适配）",
-    "缩略图由系统 QuickLook 生成（图片 / 视频 / PDF / Office 都能出图，自动带 EXIF 方向），上方面板「上预览 + 下素材条」，双击看大图、拖进正文即引用"
+    "从本机或其他工作台复制素材，也可手动粘贴截图、文件和链接",
+    "空格预览，方向键切换，F 收藏。数量菜单支持批量编辑标签，底部按钮可插入选中项",
+    "点击链接数字检查笔记提及和关联灵感板，支持从详情返回卡片",
+    "筛选菜单可切换大缩略图、标签和最近 10 批采集",
+    "清理未引用项会跳过收藏和已保存的灵感板素材。手动删除经确认后移到废纸篓"
   ],
   "featuresEn": [
-    "Current workspace only — never scans other workspaces",
-    "Reference counts scoped to this workspace, with an unreferenced filter",
-    "Insert short refs (img/xxx.png) at the cursor, or copy them",
-    "All colors/fonts come from the active theme",
-    "Thumbnails come from the system QuickLook (images / videos / PDF / Office), CapCut-style preview-over-strip layout, double-click to preview, drag into the note to reference"
+    "Copy files from Finder or another workspace, or paste screenshots, files and links",
+    "Space previews, arrow keys browse, F toggles favorites. Use the count menu for selection and tagging",
+    "Check note mentions and jump back to the card on its board",
+    "Filter by tag or the last ten collections and switch thumbnail sizes",
+    "Unused-file cleanup skips favorites and saved board assets. Confirmed manual deletion moves originals to Trash"
   ],
   "author": "随手社区",
   "main": "views.json",

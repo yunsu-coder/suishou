@@ -1,0 +1,6 @@
+[
+  {
+    "id": "inspiration", "name": "灵感板", "nameEn": "Inspiration Boards",
+    "type": "inspiration", "scope": "workspace", "placement": "sheet", "options": {}
+  }
+]

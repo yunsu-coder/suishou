@@ -30,6 +30,23 @@ final class MarkdownRenderSmokeTests: XCTestCase {
         return web
     }
 
+    func testFollowSectionUsesSourceLines() throws {
+        let web = try loadPreviewWeb()
+        let ready = expectation(description: "章节跟随")
+        web.evaluateJavaScript(#"""
+        (() => {
+          const s = "---\ntitle: 试读\n---\n# 第一节\n\n~~~\n# 不是标题\n~~~\n\n## **第一节**\n正文";
+          window.renderMd(s, "", {resetScroll:true});
+          return [1,4,7,9,10,11,4].map(line => window.followSourceLine(line));
+        })()
+        """#) { result, error in
+            XCTAssertNil(error)
+            XCTAssertEqual(result as? [Int], [-1, 0, 0, 0, 1, 1, 0])
+            ready.fulfill()
+        }
+        wait(for: [ready], timeout: 4)
+    }
+
     func testAllDocumentedSyntaxRenders() throws {
         let web = try loadPreviewWeb()
         let md = """

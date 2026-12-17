@@ -9,6 +9,9 @@ swift build -c release
 
 BIN=".build/release/MarkNote"
 APP="build/随手.app"
+if [ "${1:-}" = "--preview" ]; then
+  APP="build/随手优化版.app"
+fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
@@ -75,20 +78,15 @@ fi
 mkdir -p "$APP/Contents/Resources"
 cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
-# ── 资源：SPM 访问器（Bundle.module）只认「.app 根部 MarkNote_MarkNote.bundle」或
-#    「.build/release/…」两条固定路径 —— 必须把 bundle 放进 app 本体（真正自包含，不依赖本机 .build 残留）。
-#    双保险：bundle 根级根 + Contents/Resources 各放一份（不同 SwiftPM 版本的访问器 base 不同）。
+# ── 资源：SPM 的 Bundle.module 会先查 Bundle.main.resourceURL（即 Contents/Resources）。
+#    只放标准资源目录；在 .app 根部额外放 bundle 会被 codesign 判为 unsealed contents。
 SRC_BUNDLE=".build/release/MarkNote_MarkNote.bundle"
 if [ -d "$SRC_BUNDLE" ]; then
-  rm -rf "$APP/MarkNote_MarkNote.bundle"
-  cp -R "$SRC_BUNDLE" "$APP/MarkNote_MarkNote.bundle"
   rm -rf "$APP/Contents/Resources/MarkNote_MarkNote.bundle"
   cp -R "$SRC_BUNDLE" "$APP/Contents/Resources/MarkNote_MarkNote.bundle"
 fi
 # 资源强制以仓库为准（SPM 增量可能产出陈旧 bundle 资源 —— 打包一致性兜底）。
-# 关键：Bundle.module 访问器优先命中「.app 根部 bundle」，如不刷这里 —— 导出器会跑旧 preview.js！
-for BUNDLE_DIR in "$APP/MarkNote_MarkNote.bundle/Resources" \
-                 "$APP/Contents/Resources/MarkNote_MarkNote.bundle/Resources"; do
+for BUNDLE_DIR in "$APP/Contents/Resources/MarkNote_MarkNote.bundle/Resources"; do
   if [ -d "$BUNDLE_DIR" ]; then
     rm -rf "$BUNDLE_DIR"
     cp -R Sources/MarkNote/Resources "$BUNDLE_DIR"
@@ -105,14 +103,23 @@ cat > "$APP/Contents/Resources/build-info.json" << INFO
 INFO
 
 # ── 签名（ad-hoc，本机直接运行） ──
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+if [ "${1:-}" = "--preview" ]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.gzhysu.marknote.preview" "$APP/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName 随手优化版" "$APP/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Delete :CFBundleDocumentTypes" "$APP/Contents/Info.plist"
+  codesign --force --deep --sign - "$APP"
+  codesign --verify --deep --strict "$APP"
+  echo "==> $APP"
+  exit 0
+fi
+codesign --force --deep --sign - "$APP"
 
 # ── 部署到 应用程序 目录（桌面外运行 → 不再触发"访问桌面"TCC 询问） ──
 DEST="$HOME/Applications/随手.app"
 rm -rf "$DEST"
 mkdir -p "$HOME/Applications"
 cp -R "$APP" "$DEST"
-codesign --force --deep --sign - "$DEST" >/dev/null 2>&1 || true
+codesign --force --deep --sign - "$DEST"
 
 # ── 重新注册 LaunchServices（每次重签名后绑定失效 → Finder 打开方式/双击生效） ──
 LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
@@ -125,7 +132,7 @@ SYS_DEST="/Applications/随手.app"
 if [ -w /Applications ]; then
   rm -rf "$SYS_DEST"
   cp -R "$APP" "$SYS_DEST"
-  codesign --force --deep --sign - "$SYS_DEST" >/dev/null 2>&1 || true
+  codesign --force --deep --sign - "$SYS_DEST"
   "$LSREG" -f "$SYS_DEST" >/dev/null 2>&1 || true
 fi
 # 强制「.md 默认打开 = 随手」（写入系统 LaunchServices 默认库，不依赖 LS 的 Owner 猜测）

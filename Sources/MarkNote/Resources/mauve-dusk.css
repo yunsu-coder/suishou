@@ -1,0 +1,120 @@
+/* 暮紫 · Mauve Dusk */
+:root,
+:root[data-theme="dawn"],
+:root[data-theme="night"] {
+  --bg: #FFFCF8;
+  --surface: #F2EDF6;
+  --text: #2B2434;
+  --text-secondary: #62566D;
+  --border: #E4DAEA;
+  --border-strong: #C7B5D2;
+  --accent: #633B79;
+  --accent-ink: #552D6D;
+  --accent-soft: #EDE2F3;
+  --code-bg: #F2EDF6;
+  --code-border: #DCCCE5;
+  --code-text: #342841;
+  --note: #4A4692; --note-bg: #EFEBFA;
+  --tip: #266557; --tip-bg: #E9F2EC;
+  --warn: #804921; --warn-bg: #FAEDDE;
+  --danger: #943B56; --danger-bg: #FBE8EE;
+  --info: #4E4C87; --info-bg: #F1EDF9;
+  --muted: #786985;
+  --hl-kw: #653982;
+  --hl-str: #276B57;
+  --hl-num: #914E22;
+  --hl-comment: #6F617B;
+  --hl-type: #664081;
+  --hl-func: #424E8F;
+  --hl-tag: #8F3757;
+  --hl-attr: #784727;
+  --h1: #3A234B;
+  --h2: #633B79;
+  --h3: #584165;
+  --strong: #513066;
+  --em: #366557;
+  --hr: #DFD2E6;
+
+  --md-h1: #442651;
+  --md-h2: #684081;
+  --md-h3: #68507A;
+  --md-bold: #513066;
+  --md-italic: #366557;
+  --md-code: #814923;
+  --md-link: #4B528D;
+  --md-quote: #6A5478;
+  --md-math: #814923;
+  --md-highlight: #78431F;
+  --md-strike: #8E4660;
+  --md-insert: #276B57;
+  --md-marker: #8B7799;
+  --md-url: #786985;
+  --md-table-head: #50325F;
+  --md-embed: #4B528D;
+  --md-code-bg: #F2EDF6;
+  --md-highlight-bg: #F9E5D2;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+}
+
+#content.markdown-body {
+  box-sizing: border-box;
+  max-width: 760px;
+  margin-inline: auto;
+  padding: clamp(22px, 5vw, 54px) clamp(20px, 6vw, 62px) 64px;
+  font-family: "PingFang SC", -apple-system, system-ui, sans-serif;
+  line-height: 1.85;
+}
+
+#content.markdown-body h1 {
+  border: 0;
+  padding: 10px 0 0;
+  color: var(--h1);
+  font-family: "Songti SC", "New York", Georgia, serif;
+  font-size: clamp(1.8em, 4vw, 2.5em);
+  font-weight: 700;
+  line-height: 1.28;
+}
+
+#content.markdown-body h1::before {
+  display: block;
+  width: 30px;
+  height: 3px;
+  margin-bottom: 16px;
+  border-radius: 2px;
+  background: #BB7656;
+  content: "";
+}
+
+#content.markdown-body h2 {
+  color: var(--h2);
+  font-size: 1.38em;
+  border-bottom: 1px solid var(--border);
+}
+
+#content.markdown-body blockquote {
+  border-inline-start: 3px solid #A57AB3;
+  border-radius: 0 8px 8px 0;
+  padding: 10px 17px;
+  background: #F4EDF7;
+}
+
+#content.markdown-body pre {
+  border-radius: 10px;
+}
+
+:root[data-theme] #content.markdown-body th {
+  background: var(--surface);
+}
+
+#content.markdown-body img {
+  border-radius: 8px;
+}
+
+::selection {
+  background: #ECD9F3;
+  color: #2B2434;
+}

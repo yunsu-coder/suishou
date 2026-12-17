@@ -7,6 +7,8 @@ final class LineNumberRulerView: NSRulerView {
     private weak var textView: NSTextView?
     /// 当前光标所在行（高亮底条 + 加粗标号）— 由 editor 更新
     var currentLine: Int = 1 { didSet { needsDisplay = true } }
+    /// clangd 诊断：行号（1-based）→ 1 错误 / 2 警告
+    var diagnosticLines: [Int: Int] = [:] { didSet { needsDisplay = true } }
 
     /// 行高与文本可视范围的交集，用于绘制 & 判定
     private struct LineFragment { let y: CGFloat; let height: CGFloat }
@@ -58,6 +60,13 @@ final class LineNumberRulerView: NSRulerView {
                 let width = (num as NSString).size(withAttributes: lineNumber == currentLine ? highlightAttrs : normalAttrs).width
                 num.draw(at: NSPoint(x: x - width, y: numY + 3),
                          withAttributes: lineNumber == currentLine ? highlightAttrs : normalAttrs)
+                if let severity = diagnosticLines[lineNumber] {
+                    let color: NSColor = severity == 1 ? .systemRed : .systemOrange
+                    color.setFill()
+                    NSBezierPath(roundedRect: NSRect(x: 0, y: numY + 2, width: 2.5,
+                                                     height: max(3, numRect.height - 4)),
+                                 xRadius: 1, yRadius: 1).fill()
+                }
             }
             if numY > rect.maxY { break } // 已越过可视区，提前结束
             charIndex = lineRange.location + lineRange.length

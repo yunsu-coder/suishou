@@ -3,6 +3,15 @@ import XCTest
 
 /// 「搜索过滤三档 + 贴链接导入」：参数映射、老记录迁移、直链识别、页面媒体解析。
 final class CollectorLinkImportTests: XCTestCase {
+    func testLinkInputRejectsMissingHostsAndDeduplicatesBeforeFetching() {
+        let result = CollectorLinkImport.parseLinks(
+            " https://example.org/a.jpg\r\nhttps://example.org/a.jpg\nhttps:///missing.jpg\nftp://example.org/b.jpg\n "
+        )
+        XCTAssertEqual(result.urls.map(\.absoluteString), ["https://example.org/a.jpg"])
+        XCTAssertEqual(result.invalid, ["https:///missing.jpg", "ftp://example.org/b.jpg"])
+    }
+
+
 
     // MARK: - 搜索过滤等级
 

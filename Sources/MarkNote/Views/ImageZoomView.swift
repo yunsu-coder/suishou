@@ -7,6 +7,7 @@ struct ImageZoomView: View {
     let url: URL
     @Environment(\.dismiss) private var dismiss
     @State private var rotate = 0
+    @State private var image: NSImage?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -28,19 +29,19 @@ struct ImageZoomView: View {
             Divider()
             ZStack {
                 Color.black.opacity(0.4)
-                if let img = NSImage(contentsOf: url) {
+                if let img = image {
                     Image(nsImage: img)
                         .resizable()
                         .scaledToFit()
                         .rotationEffect(.degrees(Double(rotate) * 90))
                         .padding(16)
-                } else {
-                    Text(_LL("图片无法加载", "Cannot load image"))
-                        .foregroundStyle(.secondary)
-                }
+                } else { ProgressView().controlSize(.small) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: 520, minHeight: 400)
+        .task(id: url) {
+            image = await AssetThumbnail.image(for: url, maxPixel: 4096)
+        }
     }
 }

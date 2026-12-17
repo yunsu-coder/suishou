@@ -294,6 +294,10 @@ final class ImagePipelineTests: XCTestCase {
     /// 素材拖拽 / 插入：块级引用（视频 / 音频 / 附件卡）独占整行；行内图片原样。
     func testAssetBlockAlignment() {
         // 行内图片：不做任何包裹
+        XCTAssertEqual(MarkdownTextView.blockAligned("![a](img/a.png)", in: "# 标题", at: 0,
+                                                    forceOwnLine: true), "![a](img/a.png)\n")
+        XCTAssertEqual(MarkdownTextView.blockAligned("![a](img/a.png)", in: "旧图\n# 标题", at: 0,
+                                                    replacingLength: 2, forceOwnLine: true), "![a](img/a.png)")
         XCTAssertEqual(MarkdownTextView.blockAligned("![a](img/a.png)", in: "文字", at: 2),
                        "![a](img/a.png)")
         // 块级：两侧都缺换行 → 首尾各补一个

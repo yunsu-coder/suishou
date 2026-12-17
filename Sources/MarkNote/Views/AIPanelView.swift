@@ -1008,7 +1008,6 @@ struct AIPanelView: View {
 
     /// 打开知识库出处（回答下方的 [n] 来源）
     private func openSource(_ src: AIChatModel.SourceRef) {
-        store.selectedNoteID = src.noteID
         store.openNote(src.noteID)
     }
 

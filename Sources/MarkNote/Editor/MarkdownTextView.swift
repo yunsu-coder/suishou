@@ -12,6 +12,7 @@ final class MarkdownTextView: NSTextView {
     /// Finder 文件 URL -> 相对引用路径；直接复制文件入库（视频/大文件不读进内存）
     var fileURLHandler: ((URL) -> String?)?
     /// AI 快捷操作（翻译/改写/润色）：右键菜单回调（action, 选中文本）
+    var excerptHandler: ((NSRange, String) -> Void)?
     var aiMenuHandler: ((AIQuickAction, String) -> Void)?
     /// 当前文件扩展名（⌘/ 注释符号选择；EditorView 注入）
     var fileExtension = ""
@@ -39,7 +40,17 @@ final class MarkdownTextView: NSTextView {
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event) ?? NSMenu()
         let sel = selectedRange()
-        guard sel.length > 0, let handler = aiMenuHandler else { return menu }
+        guard sel.length > 0 else { return menu }
+        if canCaptureExcerpt {
+            let capture = NSMenuItem(title: _L("摘录到当前灵感板", "Capture in active board"),
+                                     action: #selector(captureExcerpt), keyEquivalent: "e")
+            capture.keyEquivalentModifierMask = [.command, .shift]
+            capture.image = NSImage(systemSymbolName: "text.quote", accessibilityDescription: nil)
+            capture.target = self
+            menu.addItem(.separator())
+            menu.addItem(capture)
+        }
+        guard aiMenuHandler != nil else { return menu }
         menu.addItem(.separator())
         for action in AIQuickAction.allCases {
             let item = NSMenuItem(title: "AI \(action.title)", action: #selector(runAIMenuItem(_:)), keyEquivalent: "")
@@ -49,6 +60,25 @@ final class MarkdownTextView: NSTextView {
             menu.addItem(item)
         }
         return menu
+    }
+
+    private var canCaptureExcerpt: Bool {
+        excerptHandler != nil && !hasMarkedText() && PluginManager.shared.allViews().contains { $0.type == .inspiration }
+    }
+
+    @objc private func captureExcerpt() {
+        guard canCaptureExcerpt else { return }
+        excerptHandler?(selectedRange(), string)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown, window?.firstResponder === self,
+           event.modifierFlags.intersection([.command, .shift, .control, .option]) == [.command, .shift],
+           event.charactersIgnoringModifiers?.lowercased() == "e", canCaptureExcerpt {
+            if !event.isARepeat { captureExcerpt() }
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 
     @objc private func runAIMenuItem(_ sender: NSMenuItem) {
@@ -65,51 +95,96 @@ final class MarkdownTextView: NSTextView {
 
     /// 当前填空进度（nil = 不在填空）
     private(set) var fillPlan: TemplateFillPlan?
+    private var fillText: String?
 
     /// 开始填空：选中第一个字段
     func startFill(_ plan: TemplateFillPlan) {
-        guard plan.isActive else { return }
+        if !plan.isActive {
+            if let cursor = plan.cursor { selectTemplateRange(cursor..<cursor) }
+            return
+        }
         fillPlan = plan
+        fillText = string
         if let range = fillPlan?.current {
-            setSelectedRange(NSRange(location: range.lowerBound, length: range.count))
-            scrollRangeToVisible(NSRange(location: range.lowerBound, length: range.count))
+            selectTemplateRange(range)
         }
     }
 
     /// 结束填空（保留已填内容；清除多余字段标记不需要，因为字段本身不写进文本）
-    func exitFill() {
-        guard fillPlan != nil else { return }
+    func exitFill(useTemplateCursor: Bool = false) {
+        guard let plan = fillPlan else { return }
         fillPlan = nil
-        // 落到最后一个字段之后，方便继续写正文
-        let caret = selectedRange().location + selectedRange().length
-        setSelectedRange(NSRange(location: min(caret, (string as NSString).length), length: 0))
+        fillText = nil
+        let caret = (useTemplateCursor ? plan.cursor : nil) ?? NSMaxRange(selectedRange())
+        selectTemplateRange(caret..<caret)
         window?.makeFirstResponder(self)
     }
 
-    /// 文本变了 → 同步字段范围（打字会让后面的字段整体平移）
+    private func selectTemplateRange(_ range: Range<Int>) {
+        let length = string.utf16.count
+        let start = min(length, range.lowerBound)
+        let selection = NSRange(location: start, length: min(length, range.upperBound) - start)
+        setSelectedRange(selection)
+        scrollRangeToVisible(selection)
+    }
+
     override func didChangeText() {
         super.didChangeText()
-        if !applyingCompletion { completionSession = nil }   // 任何真实输入都结束 Tab 补全会话
-        guard var plan = fillPlan else { return }
-        let edited = textStorage?.editedRange ?? NSRange(location: 0, length: 0)
-        let delta = textStorage?.changeInLength ?? 0
-        guard delta != 0 || edited.length > 0 else { return }
-        let oldStart = edited.location
-        let oldLength = max(0, edited.length - delta)
-        plan.applyEdit(editedRange: oldStart..<(oldStart + oldLength), delta: delta)
+        if !applyingCompletion { completionSession = nil }
+        guard var plan = fillPlan, let previous = fillText, !hasMarkedText(), previous != string else { return }
+        let old = Array(previous.utf16)
+        let new = Array(string.utf16)
+        var prefix = 0
+        while prefix < min(old.count, new.count), old[prefix] == new[prefix] { prefix += 1 }
+        var suffix = 0
+        while suffix < min(old.count, new.count) - prefix,
+              old[old.count - suffix - 1] == new[new.count - suffix - 1] { suffix += 1 }
+        plan.applyEdit(editedRange: prefix..<(old.count - suffix), delta: new.count - old.count)
+        fillText = string
         fillPlan = plan
     }
 
-    /// 编辑器焦点下 ⌘⌫/⌘⌦（两种退格）也会被文本系统截胡 —— 拦截并转给"删除文件"命令
+    // 每个编辑器拥有独立的撤销记录，避免跨文件撤销或清空窗口中其他控件的历史。
+    func showFindBar(replacing: Bool) {
+        let action: NSTextFinder.Action = replacing ? .showReplaceInterface : .showFindInterface
+        let item = NSMenuItem()
+        item.tag = Int(action.rawValue)
+        performTextFinderAction(item)
+    }
+
+    private final class EditorUndoManager: UndoManager {
+        weak var editor: MarkdownTextView?
+
+        override func undo() { reportChanges { super.undo() } }
+        override func redo() { reportChanges { super.redo() } }
+
+        private func reportChanges(_ action: () -> Void) {
+            let before = editor?.string
+            action()
+            if let editor, editor.string != before {
+                editor.didChangeText()
+            }
+        }
+    }
+
+    private lazy var editingUndo: UndoManager = {
+        let manager = EditorUndoManager()
+        manager.editor = self
+        return manager
+    }()
+    override var undoManager: UndoManager? { editingUndo }
+
     override func keyDown(with event: NSEvent) {
+        // 组合期间的回车、空格、方向键及标点均交还给系统输入法。
+        if hasMarkedText() { return super.keyDown(with: event) }
         // 模板填空模式：Tab / ⇧Tab 在字段间跳，Esc 结束（见 Models/NoteTemplate.swift）
         if fillPlan?.isActive == true {
             if event.keyCode == 48 {                        // Tab
                 let delta = event.modifierFlags.contains(.shift) ? -1 : 1
                 if let next = fillPlan?.advance(delta) {
-                    setSelectedRange(NSRange(location: next.lowerBound, length: next.count))
+                    selectTemplateRange(next)
                 } else {
-                    exitFill()                              // 走到头：收工，光标落在字段后
+                    if delta > 0 { exitFill(useTemplateCursor: true) }
                 }
                 return
             }
@@ -120,17 +195,14 @@ final class MarkdownTextView: NSTextView {
             completionSession = nil
             return
         }
-        if event.modifierFlags.contains(.command),
-           event.keyCode == 51 || event.keyCode == 117 {   // 51=Delete(⌫) 117=DeleteForward(⌦)
-            NotificationCenter.default.post(name: .deleteNoteRequested, object: nil)
-            return
-        }
         // REQ-ED-04 多行缩进/反缩进：⌘] / ⌘/ 缩进、⌘[ / ⇧⌘/ 反缩进（多选或当前行；含德式布局下 ⌘]/⌘[ 难按的键盘）
         if event.modifierFlags.contains(.command) {
             let ch = event.charactersIgnoringModifiers
             if ch == "/" && event.modifierFlags.contains(.shift) { blockIndent(indent: false); return }
-            if ch == "]" || ch == "/" { blockIndent(indent: true); return }
-            if ch == "[" { blockIndent(indent: false); return }
+            if !event.modifierFlags.contains(.shift) {
+                if ch == "]" || ch == "/" { blockIndent(indent: true); return }
+                if ch == "[" { blockIndent(indent: false); return }
+            }
         }
         // 代码文件：成对补全 + 选区包围 + 类型越过（VS Code 式）
         if event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
@@ -697,23 +769,31 @@ final class MarkdownTextView: NSTextView {
     /// 注入当前文件诊断（[] = 清除）
     func setDiagnostics(_ marks: [(range: NSRange, severity: Int)]) {
         if marks.isEmpty && diagnosticMarks.isEmpty { return }   // 常态零开销（大文档下尤其重要）
+        let previous = diagnosticMarks
         diagnosticMarks = marks
-        applyDiagnosticUnderlines()
+        applyDiagnosticUnderlines(removing: previous)
     }
 
-    private func applyDiagnosticUnderlines() {
+    private func applyDiagnosticUnderlines(removing previous: [(range: NSRange, severity: Int)]) {
         guard let ts = textStorage else { return }
-        let full = NSRange(location: 0, length: ts.length)
-        ts.removeAttribute(.underlineStyle, range: full)
-        ts.removeAttribute(.underlineColor, range: full)
+        // 只清理上一轮诊断范围，避免误伤查找高亮和行内代码底色。
+        for old in previous where old.range.location >= 0 &&
+            old.range.location + old.range.length <= ts.length {
+            ts.removeAttribute(.underlineStyle, range: old.range)
+            ts.removeAttribute(.underlineColor, range: old.range)
+            ts.removeAttribute(.backgroundColor, range: old.range)
+        }
         for m in diagnosticMarks {
             guard m.range.length > 0, m.range.location >= 0,
                   m.range.location + m.range.length <= ts.length else { continue }
+            let color = m.severity == 1 ? NSColor.systemRed : NSColor.systemOrange
             ts.addAttribute(.underlineStyle,
-                            value: NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue,
+                            value: NSUnderlineStyle.thick.rawValue |
+                                NSUnderlineStyle.patternDot.rawValue |
+                                NSUnderlineStyle.byWord.rawValue,
                             range: m.range)
-            ts.addAttribute(.underlineColor, value: m.severity == 1 ? NSColor.systemRed : NSColor.systemOrange,
-                            range: m.range)
+            ts.addAttribute(.underlineColor, value: color, range: m.range)
+            ts.addAttribute(.backgroundColor, value: color.withAlphaComponent(0.075), range: m.range)
         }
     }
 
@@ -902,7 +982,7 @@ final class MarkdownTextView: NSTextView {
         return urls.first
     }
 
-    private static func extractBitmap(_ pb: NSPasteboard) -> (Data, String?)? {
+    static func extractBitmap(_ pb: NSPasteboard) -> (Data, String?)? {
         // 1. Finder 复制文件（含图片文件）
         if let urls = pb.readObjects(forClasses: [NSURL.self],
                                      options: [.urlReadingFileURLsOnly: true, .urlReadingContentsConformToTypes: [UTType.image.identifier]]) as? [URL],
@@ -939,17 +1019,19 @@ final class MarkdownTextView: NSTextView {
 
     /// 块级素材引用（`<video>` / `<audio>` / 附件卡 `@[…]`）应当独占整行：插入位置缺换行时自动补齐，
     /// 避免两个视频 / 卡片挤在同一行。行内语法（图片等）原样返回。
-    static func blockAligned(_ text: String, in string: String, at index: Int) -> String {
+    static func blockAligned(_ text: String, in string: String, at index: Int,
+                             replacingLength: Int = 0, forceOwnLine: Bool = false) -> String {
         let isBlock = text.hasPrefix("<video") || text.hasPrefix("<audio") || text.hasPrefix("@[")
-        guard isBlock else { return text }
+        guard forceOwnLine || isBlock else { return text }
         let ns = string as NSString
         let loc = min(max(0, index), ns.length)
         var out = text
         // 文首 / 文末分别视为「已是行首」「尚无字符」：文末要补换行，让块级元素闭合成整行
         let before = loc > 0 ? ns.substring(with: NSRange(location: loc - 1, length: 1)) : "\n"
-        if before != "\n" { out = "\n" + out }
-        let after = loc < ns.length ? ns.substring(with: NSRange(location: loc, length: 1)) : ""
-        if after != "\n" { out += "\n" }
+        if before != "\n", !out.hasPrefix("\n") { out = "\n" + out }
+        let end = loc + min(max(0, replacingLength), ns.length - loc)
+        let after = end < ns.length ? ns.substring(with: NSRange(location: end, length: 1)) : ""
+        if after != "\n", !out.hasSuffix("\n") { out += "\n" }
         return out
     }
 

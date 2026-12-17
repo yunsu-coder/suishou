@@ -1,0 +1,31 @@
+{
+  "id": "view-inspiration",
+  "name": "灵感板",
+  "nameEn": "Inspiration Boards",
+  "version": "1.1.0",
+  "kind": "views",
+  "desc": "从素材库挑选图片、视频或附件，分板编排，逐项写下构思，生成 Markdown 笔记或导出带原件的文件夹。",
+  "descEn": "Arrange workspace assets, annotate each item and publish to a note or a portable folder.",
+  "features": [
+    "选中文字按 ⌘⇧E 摘录，单独写批注，再从卡片跳回原文",
+    "多块灵感板，按工作台保留",
+    "网格选中后直接加入，自动去重",
+    "逐项写构思、调整顺序，保留标签和采集来源",
+    "生成 Markdown 笔记，或导出附带原件的文件夹",
+    "文字卡、拖动序号排序、复制整块板",
+    "灵感拼图可选择 1 至 9 张图，预览后复制或保存 PNG"
+  ],
+  "featuresEn": [
+    "Capture selected text with ⌘⇧E, annotate and jump back to the source",
+    "Multiple workspace boards",
+    "Add a grid selection without duplicates",
+    "Annotate and reorder assets",
+    "Publish a note or export originals with Markdown",
+    "Text cards, drag reordering and board duplication",
+    "Create collages from up to nine images, then copy or save a PNG"
+  ],
+  "author": "随手",
+  "main": "views.json",
+  "minAppVersion": "2.0.0",
+  "icon": "rectangle.3.group.fill"
+}

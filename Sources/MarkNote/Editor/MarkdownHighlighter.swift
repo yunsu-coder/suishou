@@ -169,7 +169,7 @@ enum MarkdownHighlighter {
             }
         }
         // HTML 标签
-        regexMatches(#"</?[A-Za-z][A-Za-z0-9-]*(\s[^<>]*)?/?>"#, in: line, base: lineRange.location,
+        regexMatches(InlinePattern.html, in: line, base: lineRange.location,
                      kind: .htmlTag, into: &out)
         // Callout / 告警整行（::: tip / !!! warning）
         if trimmed.hasPrefix(":::") || trimmed.hasPrefix("!!!") {
@@ -253,47 +253,72 @@ enum MarkdownHighlighter {
         }
     }
 
+    // 固定规则由 Swift 线程安全地延迟初始化，避免每行重复编译。
+    private enum InlinePattern {
+        static let html = try? NSRegularExpression(pattern: #"</?[A-Za-z][A-Za-z0-9-]*(\s[^<>]*)?/?>"#)
+        static let code = try? NSRegularExpression(pattern: #"`[^`\n]+`"#)
+        static let asset = try? NSRegularExpression(pattern: #"([!@])\[([^\]\n]*)\]\(([^)\s]+)\)"#)
+        static let link = try? NSRegularExpression(pattern: #"\[([^\]\n]*)\]\(([^)\s]+)\)"#)
+        static let keyboard = try? NSRegularExpression(pattern: #"\[\[[^\[\]\n]{1,24}\]\]"#)
+        static let mention = try? NSRegularExpression(pattern: #"(^|[\s(])@[\p{L}\p{N}_\-]{1,24}"#)
+        static let emoji = try? NSRegularExpression(pattern: #":[a-zA-Z0-9_+\-]{2,32}:"#)
+        static let badge = try? NSRegularExpression(pattern: #"\[badge:[^\]\n]{1,40}\]"#)
+        static let footnote = try? NSRegularExpression(pattern: #"\[\^[^\]\n]{1,32}\]"#)
+        static let toc = try? NSRegularExpression(pattern: #"\[TOC\]"#)
+        static let anchor = try? NSRegularExpression(pattern: #"\{#[A-Za-z0-9_\-\u4e00-\u9fa5]{1,40}\}"#)
+        static let subscriptText = try? NSRegularExpression(pattern: #"(?<!~)~[^~\n]{1,80}~(?!~)"#)
+        static let superscriptText = try? NSRegularExpression(pattern: #"(?<!\^)\^[^\^\n]{1,80}\^(?!\^)"#)
+        static let math = try? NSRegularExpression(pattern: #"\$\$[^$\n]+\$\$|\$[^$\n]+\$"#)
+        static let boldStars = try? NSRegularExpression(pattern: #"\*\*[^*\n]+\*\*"#)
+        static let boldUnderscores = try? NSRegularExpression(pattern: #"__[^_\n]+__"#)
+        static let italicStars = try? NSRegularExpression(pattern: #"(?<!\*)\*[^*\n]{1,200}\*(?!\*)"#)
+        static let italicUnderscores = try? NSRegularExpression(pattern: #"(?<!_)_[^_\n]{1,200}_(?!_)"#)
+        static let highlight = try? NSRegularExpression(pattern: #"==[^=\n]{1,120}=="#)
+        static let strikethrough = try? NSRegularExpression(pattern: #"~~[^~\n]{1,120}~~"#)
+        static let insert = try? NSRegularExpression(pattern: #"\+\+[^\n]{1,120}\+\+"#)
+    }
+
     /// 行内表达式（顺序由 priority 决定；重叠由符号优先级覆盖）
     private static func inlineTokens(in line: String, baseOffset: Int, into out: inout [MDToken]) {
-        regexMatches(#"`[^`\n]+`"#, in: line, base: baseOffset, kind: .code, into: &out)
+        regexMatches(InlinePattern.code, in: line, base: baseOffset, kind: .code, into: &out)
         // 图片 / 视频 / 音频 / 附件：![说明](路径)、@[附件](路径) —— 标记 / 说明 / 路径 分别上色
-        linkLikeMatches(#"([!@])\[([^\]\n]*)\]\(([^)\s]+)\)"#, in: line, base: baseOffset,
+        linkLikeMatches(InlinePattern.asset, in: line, base: baseOffset,
                         labelKind: .embed, into: &out)
         // 普通链接：[说明](路径)
-        linkLikeMatches(#"\[([^\]\n]*)\]\(([^)\s]+)\)"#, in: line, base: baseOffset,
+        linkLikeMatches(InlinePattern.link, in: line, base: baseOffset,
                         labelKind: .linkLabel, into: &out, singleGroup: true)
         // 键帽 [[⌘S]]、提及 @名字、Emoji :smile:、徽章 [badge:成功]
-        delimitedMatches(#"\[\[[^\[\]\n]{1,24}\]\]"#, in: line, base: baseOffset, kind: .kbd,
+        delimitedMatches(InlinePattern.keyboard, in: line, base: baseOffset, kind: .kbd,
                          markerLength: 2, into: &out)
-        regexMatches(#"(^|[\s(])@[\p{L}\p{N}_\-]{1,24}"#, in: line, base: baseOffset, kind: .mention, into: &out)
-        regexMatches(#":[a-zA-Z0-9_+\-]{2,32}:"#, in: line, base: baseOffset, kind: .emoji, into: &out)
-        delimitedMatches(#"\[badge:[^\]\n]{1,40}\]"#, in: line, base: baseOffset, kind: .badge,
+        regexMatches(InlinePattern.mention, in: line, base: baseOffset, kind: .mention, into: &out)
+        regexMatches(InlinePattern.emoji, in: line, base: baseOffset, kind: .emoji, into: &out)
+        delimitedMatches(InlinePattern.badge, in: line, base: baseOffset, kind: .badge,
                          markerLength: 1, into: &out)
         // 脚注引用 / TOC / 锚点：安静处理（走标记色，避免抢镜）
-        regexMatches(#"\[\^[^\]\n]{1,32}\]"#, in: line, base: baseOffset, kind: .marker, into: &out)
-        regexMatches(#"\[TOC\]"#, in: line, base: baseOffset, kind: .marker, into: &out)
-        regexMatches(#"\{#[A-Za-z0-9_\-\u4e00-\u9fa5]{1,40}\}"#, in: line, base: baseOffset, kind: .marker, into: &out)
-        regexMatches(#"(?<!~)~[^~\n]{1,80}~(?!~)"#, in: line, base: baseOffset, kind: .marker, into: &out)
-        regexMatches(#"(?<!\^)\^[^\^\n]{1,80}\^(?!\^)"#, in: line, base: baseOffset, kind: .marker, into: &out)
-        regexMatches(#"\$\$[^$\n]+\$\$|\$[^$\n]+\$"#, in: line, base: baseOffset, kind: .math, into: &out)
-        delimitedMatches(#"\*\*[^*\n]+\*\*"#, in: line, base: baseOffset, kind: .bold, markerLength: 2, into: &out)
-        delimitedMatches(#"__[^_\n]+__"#, in: line, base: baseOffset, kind: .bold, markerLength: 2, into: &out)
-        delimitedMatches(#"(?<!\*)\*[^*\n]{1,200}\*(?!\*)"#, in: line, base: baseOffset, kind: .italic,
+        regexMatches(InlinePattern.footnote, in: line, base: baseOffset, kind: .marker, into: &out)
+        regexMatches(InlinePattern.toc, in: line, base: baseOffset, kind: .marker, into: &out)
+        regexMatches(InlinePattern.anchor, in: line, base: baseOffset, kind: .marker, into: &out)
+        regexMatches(InlinePattern.subscriptText, in: line, base: baseOffset, kind: .marker, into: &out)
+        regexMatches(InlinePattern.superscriptText, in: line, base: baseOffset, kind: .marker, into: &out)
+        regexMatches(InlinePattern.math, in: line, base: baseOffset, kind: .math, into: &out)
+        delimitedMatches(InlinePattern.boldStars, in: line, base: baseOffset, kind: .bold, markerLength: 2, into: &out)
+        delimitedMatches(InlinePattern.boldUnderscores, in: line, base: baseOffset, kind: .bold, markerLength: 2, into: &out)
+        delimitedMatches(InlinePattern.italicStars, in: line, base: baseOffset, kind: .italic,
                          markerLength: 1, into: &out)
-        delimitedMatches(#"(?<!_)_[^_\n]{1,200}_(?!_)"#, in: line, base: baseOffset, kind: .italic,
+        delimitedMatches(InlinePattern.italicUnderscores, in: line, base: baseOffset, kind: .italic,
                          markerLength: 1, into: &out)
-        delimitedMatches(#"==[^=\n]{1,120}=="#, in: line, base: baseOffset, kind: .highlight,
+        delimitedMatches(InlinePattern.highlight, in: line, base: baseOffset, kind: .highlight,
                          markerLength: 2, into: &out)
-        delimitedMatches(#"~~[^~\n]{1,120}~~"#, in: line, base: baseOffset, kind: .strikethrough,
+        delimitedMatches(InlinePattern.strikethrough, in: line, base: baseOffset, kind: .strikethrough,
                          markerLength: 2, into: &out)
-        delimitedMatches(#"\+\+[^\n]{1,120}\+\+"#, in: line, base: baseOffset, kind: .insert,
+        delimitedMatches(InlinePattern.insert, in: line, base: baseOffset, kind: .insert,
                          markerLength: 2, into: &out)
     }
 
     /// 前后带定界符的行内语法：把定界符单独标成 .marker，内容按各自类型上色。
-    private static func delimitedMatches(_ pattern: String, in line: String, base: Int, kind: MDKind,
+    private static func delimitedMatches(_ pattern: NSRegularExpression?, in line: String, base: Int, kind: MDKind,
                                          markerLength: Int, into out: inout [MDToken]) {
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return }
+        guard let re = pattern else { return }
         let ns = line as NSString
         re.enumerateMatches(in: line, range: NSRange(location: 0, length: ns.length)) { m, _, _ in
             guard let m else { return }
@@ -311,10 +336,10 @@ enum MarkdownHighlighter {
     /// 链接类语法：标记（[]() 与可选的 ! / @）走中性色，说明文字与路径分别上色。
     /// - `singleGroup = true`：模式为 `[说明](路径)`（普通链接）
     /// - `singleGroup = false`：模式为 `([!@]?)[说明](路径)`（图片 / 附件，前缀标记单列一组）
-    private static func linkLikeMatches(_ pattern: String, in line: String, base: Int,
+    private static func linkLikeMatches(_ pattern: NSRegularExpression?, in line: String, base: Int,
                                         labelKind: MDKind, into out: inout [MDToken],
                                         singleGroup: Bool = false) {
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return }
+        guard let re = pattern else { return }
         let ns = line as NSString
         re.enumerateMatches(in: line, range: NSRange(location: 0, length: ns.length)) { m, _, _ in
             guard let m else { return }
@@ -345,9 +370,9 @@ enum MarkdownHighlighter {
         }
     }
 
-    private static func regexMatches(_ pattern: String, in line: String, base: Int, kind: MDKind,
+    private static func regexMatches(_ pattern: NSRegularExpression?, in line: String, base: Int, kind: MDKind,
                                      into out: inout [MDToken]) {
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return }
+        guard let re = pattern else { return }
         let ns = line as NSString
         re.enumerateMatches(in: line, range: NSRange(location: 0, length: ns.length)) { m, _, _ in
             guard let m else { return }

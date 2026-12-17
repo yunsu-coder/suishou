@@ -8,8 +8,6 @@ extension Notification.Name {
     static let editorModeDidChange = Notification.Name("editorModeDidChange")
     /// 「插入」菜单 → 编辑器光标处插入语法
     static let insertMarkdown = Notification.Name("insertMarkdown")
-    /// 编辑器内 ⌘⌫/⌘⌦ → 删除选中文件
-    static let deleteNoteRequested = Notification.Name("deleteNoteRequested")
     /// 命令面板请求
     static let commandPaletteRequested = Notification.Name("commandPaletteRequested")
     /// 面板命令（新建文件夹/导入/附件/版本——由命令面板转发给视图）
@@ -35,6 +33,12 @@ extension Notification.Name {
     static let themeEasterEggTriggered = Notification.Name("themeEasterEggTriggered")
     /// 手动更新（检查本地仓库 → 重建并重启）
     static let checkUpdateRequested = Notification.Name("checkUpdateRequested")
+    /// 打开插件管理面板（可从设置页或命令面板触发）
+    static let openPluginMarketRequested = Notification.Name("openPluginMarketRequested")
+    /// 打开指定插件视图（object 为 PluginViewType.rawValue）
+    static let openPluginViewRequested = Notification.Name("openPluginViewRequested")
+    /// 打开模板选择器（可从插件管理或命令面板触发）
+    static let openTemplatePickerRequested = Notification.Name("openTemplatePickerRequested")
 }
 
 /// 「插入」菜单支持的类型（随通知 object 传）
@@ -57,6 +61,16 @@ enum InsertKind: String, CaseIterable {
 /// 双通道：AppKit openFiles + AppleEvent kAEOpenDocuments（LaunchServices 必然路径）
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var store: NotesStore?
+
+    @MainActor
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let store, !store.flush() else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = _L("笔记尚未保存，已取消退出", "Quit cancelled — unsaved changes")
+        alert.informativeText = store.saveError ?? _L("请先复制正文或重试保存。", "Copy your text or retry saving.")
+        alert.runModal()
+        return .terminateCancel
+    }
 
     @MainActor
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -370,7 +384,7 @@ struct MarkNoteApp: App {
             """
             新建文件                         ⌘N
             保存                             ⌘S
-            删除当前文件（移入废纸篓）       ⌘⌫
+            删除当前文件（移入废纸篓）       ⌥⌘⌫
             视图模式：编辑 / 分屏 / 预览   ⌘1 / ⌘2 / ⌘3
             导入文件                         ⌘⇧I
             上一篇 / 下一篇笔记             ⌥⌘↑ / ⌥⌘↓
@@ -381,7 +395,7 @@ struct MarkNoteApp: App {
             """
             New File                         ⌘N
             Save                             ⌘S
-            Delete Current File (Trash)      ⌘⌫
+            Delete Current File (Trash)      ⌥⌘⌫
             View Mode: Edit / Split / Preview   ⌘1 / ⌘2 / ⌘3
             Import Files                     ⌘⇧I
             Previous / Next Note             ⌥⌘↑ / ⌥⌘↓
@@ -413,6 +427,16 @@ struct MarkNoteApp: App {
             CommandGroup(replacing: .saveItem) {
                 Button(_LL("关闭标签页", "Close Tab")) { store.closeCurrentTab() }
                     .keyboardShortcut("w", modifiers: [.command])
+                Button(_LL("重新打开关闭的标签页", "Reopen Closed Tab")) { store.reopenClosedTab() }
+                    .keyboardShortcut("t", modifiers: [.command, .shift])
+                    .disabled(store.closedTabs.isEmpty)
+                Divider()
+                Button(_LL("上一个标签页", "Previous Tab")) { store.selectAdjacentTab(-1) }
+                    .keyboardShortcut("[", modifiers: [.command, .shift])
+                    .disabled(store.openTabs.count < 2)
+                Button(_LL("下一个标签页", "Next Tab")) { store.selectAdjacentTab(1) }
+                    .keyboardShortcut("]", modifiers: [.command, .shift])
+                    .disabled(store.openTabs.count < 2)
             }
 
             // 替换系统 New Window：⌘N = 新建文件（否则被"新建窗口"抢占）
@@ -432,8 +456,8 @@ struct MarkNoteApp: App {
                 Divider()
                 Button(_LL("保存", "Save")) { store.saveNow() }
                     .keyboardShortcut("s", modifiers: [.command])
-                Button(_LL("删除选中文件（物理删除）", "Delete Selected File (Permanent)")) { store.deleteSelection() }
-                    .keyboardShortcut(.delete, modifiers: [.command])
+                Button(_LL("将选中文件移入废纸篓", "Move Selected Files to Trash")) { store.deleteSelection() }
+                    .keyboardShortcut(.delete, modifiers: [.command, .option])
                 Divider()
                 Button(_LL("上一篇文件", "Previous Note")) { store.moveSelection(-1) }
                     .keyboardShortcut(.upArrow, modifiers: [.command, .option])

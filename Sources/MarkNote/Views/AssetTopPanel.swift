@@ -12,7 +12,7 @@ struct AssetTopPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            AssetGridView(spec: spec)
+            AssetGridView(spec: spec, receivesCollectorBatches: true)
                 .environment(store)
                 .frame(height: height)
             PanelResizeHandle(value: Binding(

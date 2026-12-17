@@ -1,12 +1,6 @@
 import SwiftUI
 import WebKit
 
-/// 预览滚动跟随目标：标题文本 + 同名出现序号（跳过第 k 次出现）
-struct PreviewHeadingTarget: Equatable {
-    let text: String
-    let occurrence: Int
-}
-
 /// 实时预览 —— 单个 WKWebView 渲染整套 markdown 管线
 /// （markdown-it + KaTeX + mermaid + highlight.js，全部离线内置）。
 /// 文本变化 180ms 防抖后一次性 JS 全量渲染。
@@ -54,8 +48,8 @@ struct PreviewView: NSViewRepresentable {
     var showImageCaptions: Bool = true
     /// 预览内附件链接点击（相对路径已解析为 file URL）
     var onOpenFile: (URL) -> Void
-    /// 滚动跟随：光标所在标题（含同名出现序号）；nil = 光标前无标题
-    var headingTarget: PreviewHeadingTarget?
+    /// 光标所在行（从 1 开始），nil 表示允许独立阅读。
+    var followLine: Int?
     /// 远程图片缓存版本（下载完成 +1 → 触发重渲染）
     var imageCacheVersion: Int
     /// 图片注册表（路径 → data URL）：Performance — 每帧预览只传 md 原文，图片不重复桥接
@@ -107,6 +101,15 @@ struct PreviewView: NSViewRepresentable {
             context.coordinator.webReady = false // makeNSView 写入需对外可见（didFinish 后置 true）
         }
         return web
+    }
+
+    static func dismantleNSView(_ web: WKWebView, coordinator: Coordinator) {
+        coordinator.webRef = nil
+        web.navigationDelegate = nil
+        web.stopLoading()
+        for name in ["openURL", "openImage", "openFile", "readerFocus"] {
+            web.configuration.userContentController.removeScriptMessageHandler(forName: name)
+        }
     }
 
     func updateNSView(_ web: WKWebView, context: Context) {
@@ -164,11 +167,13 @@ struct PreviewView: NSViewRepresentable {
         var webReady = false
         /// 渲染指纹仲裁（C-01：内容/参数任一变化才渲染，避免同长度编辑漏渲）
         private var renderState = PreviewRenderState()
-        private var lastHeading: PreviewHeadingTarget?
+        private var lastFollowLine: Int?
+        private var refreshObserver: NSObjectProtocol?
+        private var pendingText: String?
         private var followWorkItem: DispatchWorkItem?
         /// 图片注册表增量分发状态
         private var lastRegistryVersion = 0
-        private var lastRegistryKeys: Set<String> = []
+        private var lastRegistryValues: [String: String] = [:]
         /// 字体注册表增量分发状态
         private var lastFontRegistryVersion = 0
         private var lastFontFamilyKeys: Set<String> = []
@@ -186,7 +191,7 @@ struct PreviewView: NSViewRepresentable {
                 self.renderState.reset()
                 self.scheduleRender(web)
             }
-            NotificationCenter.default.addObserver(forName: .renderForceRefresh, object: nil, queue: .main) { [weak self] _ in
+            refreshObserver = NotificationCenter.default.addObserver(forName: .renderForceRefresh, object: nil, queue: .main) { [weak self] _ in
                 guard let self, let web = self.webRef else { return }
                 self.renderState.reset()
                 self.scheduleRender(web)
@@ -195,30 +200,33 @@ struct PreviewView: NSViewRepresentable {
 
         deinit {
             if let pluginsObserver { NotificationCenter.default.removeObserver(pluginsObserver) }
-            // 反注册：避免 WKUserContentController 强持 handler 造成泄漏
-            if let web = webRef {
-                web.configuration.userContentController.removeScriptMessageHandler(forName: "openURL")
-                web.configuration.userContentController.removeScriptMessageHandler(forName: "openImage")
-                web.configuration.userContentController.removeScriptMessageHandler(forName: "openFile")
-            }
+            if let refreshObserver { NotificationCenter.default.removeObserver(refreshObserver) }
+            renderWorkItem?.cancel()
+            followWorkItem?.cancel()
         }
 
         weak var webRef: WKWebView?
 
         func scheduleRender(_ web: WKWebView) {
+            guard webReady else { return }
             let md = parent.liveText
+            guard pendingText != md else { return }
+            pendingText = md
             renderWorkItem?.cancel()
             let item = DispatchWorkItem { [weak self, weak web] in
                 guard let self, let web else { return }
+                guard self.webRef === web else { return }
+                self.pendingText = nil
                 self.performRender(web, md: md)
             }
             renderWorkItem = item
             // 智能降频：文档越大防抖越长（打击"每击键全量重建 DOM"的卡顿感）
             // 智能降频（按体量线性）；>200K 再降一档（书写连续时预览让路）
-            let delay: Double = md.count > 200_000 ? 0.80
-                             : md.count > 100_000 ? 0.60
-                             : md.count > 60_000 ? 0.45
-                             : md.count > 20_000 ? 0.30
+            let size = md.utf16.count
+            let delay: Double = size > 200_000 ? 0.80
+                             : size > 100_000 ? 0.60
+                             : size > 60_000 ? 0.45
+                             : size > 20_000 ? 0.30
                              : (webReady ? 0.20 : 0.05)
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
         }
@@ -239,7 +247,7 @@ struct PreviewView: NSViewRepresentable {
             let renderPluginJS = renderPlugins.map { "try { " + $0.js + " } catch (e) {}" }.joined(separator: "\n")
             let pluginTheme = PluginManager.shared.enabledTheme()
             let pluginThemeID = pluginTheme?.id ?? "-"
-            let meta = "\(base)|\(scale)|\(dark)|\(theme ?? "-")|\(parent.imageCacheVersion)|\(parent.previewFont)|\(parent.fontRegistryVersion)|\(parent.glass)|\(pluginThemeID)|\(RenderModules.hash())|\(renderPluginHash)"
+            let meta = "\(parent.renderMode)|\(parent.showImageCaptions)|\(base)|\(scale)|\(dark)|\(theme ?? "-")|\(parent.imageCacheVersion)|\(parent.imageRegistryVersion)|\(parent.previewFont)|\(parent.fontRegistryVersion)|\(parent.glass)|\(pluginThemeID)|\(RenderModules.hash())|\(renderPluginHash)"
             let decision = renderState.shouldRender(md: md, meta: meta, token: token)
             guard decision.render else { return }
             pushNewImageEntries(web)
@@ -303,7 +311,15 @@ struct PreviewView: NSViewRepresentable {
               document.body.style.backgroundColor = \(parent.glass > 0 ? "'transparent'" : "''");
             }
             """
-            web.evaluateJavaScript(js, completionHandler: nil)
+            web.evaluateJavaScript(js) { [weak self, weak web] _, error in
+                guard let self, let web, self.webRef === web else { return }
+                if error != nil {
+                    self.renderState.reset()
+                    return
+                }
+                self.lastFollowLine = nil
+                self.scheduleFollow(web)
+            }
             // 渲染诊断回传（UserDefaults 通道；独立查询，不再包裹 renderMd —— 修复主面板空白）
             let statsJS = """
             JSON.stringify({
@@ -344,8 +360,8 @@ struct PreviewView: NSViewRepresentable {
             let v = parent.imageRegistryVersion
             guard v != lastRegistryVersion else { return }
             lastRegistryVersion = v
-            for (path, dataURL) in reg where !lastRegistryKeys.contains(path) {
-                lastRegistryKeys.insert(path)
+            for (path, dataURL) in reg where lastRegistryValues[path] != dataURL {
+                lastRegistryValues[path] = dataURL
                 let p = PreviewView.Coordinator.jsString(path)
                 let d = PreviewView.Coordinator.jsString(dataURL)
                 web.evaluateJavaScript("if (window.__setEntry) window.__setEntry(\(p), \(d));")
@@ -368,13 +384,16 @@ struct PreviewView: NSViewRepresentable {
 
         /// 编辑光标移动 → 预览滚动跟随（120ms 防抖）
         func scheduleFollow(_ web: WKWebView) {
-            guard let target = parent.headingTarget, target != lastHeading else { return }
-            lastHeading = target
+            guard webReady, parent.followLine != lastFollowLine else { return }
+            lastFollowLine = parent.followLine
             followWorkItem?.cancel()
+            guard let line = parent.followLine else {
+                web.evaluateJavaScript("window.resetSectionFollow?.()")
+                return
+            }
             let item = DispatchWorkItem { [weak self, weak web] in
-                guard let self, let web else { return }
-                let t = PreviewView.Coordinator.jsString(target.text)
-                web.evaluateJavaScript("if (window.scrollToHeading) window.scrollToHeading(\(t), \(target.occurrence))")
+                guard let self, let web, self.webRef === web, self.parent.followLine == line else { return }
+                web.evaluateJavaScript("window.followSourceLine?.(\(line))")
             }
             followWorkItem = item
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
@@ -391,6 +410,11 @@ struct PreviewView: NSViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             webReady = true
+            renderState.reset()
+            lastRegistryValues.removeAll()
+            lastFontFamilyKeys.removeAll()
+            lastRegistryVersion = -1
+            lastFontRegistryVersion = -1
             scheduleRender(webView)
         }
 

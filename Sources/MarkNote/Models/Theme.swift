@@ -47,6 +47,39 @@ enum Theme: String, CaseIterable, Identifiable, Codable {
     var rowSelectionColor: Color { accent }
 }
 
+/// 随应用发布的默认外观，与用户导入的主题包独立更新。
+enum MauveDusk {
+    static let id = "builtin-mauve-dusk"
+
+    static let artwork: NSImage? = {
+        guard let url = Bundle.module.url(forResource: "mauve-dusk-welcome", withExtension: "jpg", subdirectory: "Resources")
+        else { return nil }
+        return NSImage(contentsOf: url)
+    }()
+
+    static var theme: PluginTheme? {
+        guard let css = Bundle.module.url(forResource: "mauve-dusk", withExtension: "css", subdirectory: "Resources") else {
+            return nil
+        }
+        return PluginTheme(
+            id: id,
+            name: _L("暮紫", "Mauve Dusk"),
+            desc: _L("动漫暮色、暖白纸面与铜橙细节", "Anime twilight, warm paper and copper accents"),
+            cssFile: css.path,
+            swatchHex: "#633B79",
+            dir: css.deletingLastPathComponent().path,
+            uiFont: nil,
+            codeFont: nil,
+            displayFont: nil,
+            icons: [:],
+            easterEgg: nil,
+            motion: nil,
+            glass: 0,
+            experience: nil
+        )
+    }
+}
+
 /// 当前主题（设置持久化，默认晨曦；过去固定单主题）
 var currentTheme: Theme {
     Theme(rawValue: UserDefaults.standard.string(forKey: "theme") ?? "") ?? .dawn
@@ -69,7 +102,7 @@ var allThemeOptions: [ThemeOption] {
                     name: $0.name,
                     subtitle: $0.desc,
                     swatch: PluginCSS.color(from: $0.swatchHex).map { Color(nsColor: $0) },
-                    isPlugin: true)
+                    isPlugin: $0.id != MauveDusk.id)
     }
 }
 

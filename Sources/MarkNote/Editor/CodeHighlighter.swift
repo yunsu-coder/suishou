@@ -46,6 +46,9 @@ enum CodeHighlighter {
         var lineStart = true
         /// 刚扫过 class / struct / enum … → 下一个标识符是类型名（VS Code 同款上色）
         var expectTypeName = false
+        /// 上一个已识别的标识符：用于 `int value` / `double ans = …` 这类变量声明。
+        var previousKind: CodeKind?
+        var previousWord: String?
 
         while i < len {
             let c = ns.character(at: i)
@@ -127,13 +130,25 @@ enum CodeHighlighter {
                 var j = i + 1
                 while j < len, isIdentBody(ns.character(at: j), allowDash: false) { j += 1 }
                 let word = ns.substring(with: NSRange(location: i, length: j - i))
+                var assigned: CodeKind?
                 if expectTypeName, !syntax.keywords.contains(word) {
                     add(&out, i, j, .type)
                     expectTypeName = false
+                    assigned = .type
                 } else if let kind = classify(word, syntax: syntax, ns: ns, end: j) {
                     add(&out, i, j, kind)
                     expectTypeName = Self.typeIntroducers.contains(word)
+                    assigned = kind
+                } else if isMemberAccess(ns, at: i) {
+                    add(&out, i, j, .property)
+                    assigned = .property
+                } else if isVariableName(word, ns: ns, end: j,
+                                         previousKind: previousKind, previousWord: previousWord) {
+                    add(&out, i, j, .variable)
+                    assigned = .variable
                 }
+                previousKind = assigned
+                previousWord = assigned == nil ? nil : word
                 i = j
                 continue
             }
@@ -150,6 +165,38 @@ enum CodeHighlighter {
         if syntax.functionCalls, next < ns.length, ns.character(at: next) == 40 { return .function }
         if syntax.keyBeforeColon, next < ns.length, ns.character(at: next) == 58 { return .property }
         return nil
+    }
+
+    /// `obj.field` / `Foo::value` / `ptr->field`：成员色（One Dark 的属性金）。
+    private static func isMemberAccess(_ ns: NSString, at index: Int) -> Bool {
+        let p = previousNonSpace(ns, before: index)
+        guard p >= 0 else { return false }
+        if ns.character(at: p) == 46 { return true }                    // .
+        if ns.character(at: p) == 62 {                                  // >
+            let q = previousNonSpace(ns, before: p)
+            return q >= 0 && ns.character(at: q) == 45                  // ->
+        }
+        if ns.character(at: p) == 58 {                                  // ::
+            let q = previousNonSpace(ns, before: p)
+            return q >= 0 && ns.character(at: q) == 58
+        }
+        return false
+    }
+
+    /// 只给“像变量名”的少数位置补色，避免把所有裸标识符都染红。
+    private static func isVariableName(_ word: String, ns: NSString, end: Int,
+                                       previousKind: CodeKind?, previousWord: String?) -> Bool {
+        guard !word.isEmpty, word.first?.isUppercase != true else { return false }
+        let next = nextNonSpace(ns, from: end)
+        let nextChar: unichar? = next < ns.length ? ns.character(at: next) : nil
+        if nextChar == 61 { return true }                               // name =
+        if previousKind == .type { return true }                        // int name
+        if previousKind == .keyword,
+           let previousWord,
+           ["auto", "let", "var", "const", "static", "final"].contains(previousWord) {
+            return true                                                // let name / auto name
+        }
+        return false
     }
 
     // MARK: - HTML / XML
@@ -517,6 +564,16 @@ enum CodeHighlighter {
             let c = ns.character(at: j)
             if c != 32, c != 9, c != 10, c != 13 { break }
             j += 1
+        }
+        return j
+    }
+
+    private static func previousNonSpace(_ ns: NSString, before i: Int) -> Int {
+        var j = min(i, ns.length) - 1
+        while j >= 0 {
+            let c = ns.character(at: j)
+            if c != 32, c != 9, c != 10, c != 13 { break }
+            j -= 1
         }
         return j
     }

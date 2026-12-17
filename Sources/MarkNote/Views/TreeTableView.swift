@@ -119,6 +119,10 @@ struct TreeTableView: NSViewRepresentable {
         let delegate = context.coordinator
         let tv = MarkNoteTableView()
         tv.usesAlternatingRowBackgroundColors = false
+        if appAppearance.pluginThemeID == MauveDusk.id, let surface = appAppearance.surface {
+            tv.backgroundColor = surface
+            scroll.backgroundColor = surface
+        }
         tv.allowsMultipleSelection = true
         tv.allowsEmptySelection = true
         tv.rowHeight = 24 // VSCode 树行高

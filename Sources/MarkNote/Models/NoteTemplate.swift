@@ -41,7 +41,7 @@ struct TemplateContext {
 /// 展开结果：最终正文 + 需要用户填的字段范围（字符偏移）
 struct TemplateExpansion: Equatable {
     var text: String
-    /// 字段在 text 中的字符范围（按出现顺序），供编辑器 Tab 跳转
+    /// 字段在 text 中的 UTF-16 范围（按出现顺序），供编辑器 Tab 跳转
     var fields: [Range<Int>]
     /// `{{cursor}}` 指定的光标位置（没有就用最后一个字段之后 / 文末）
     var cursor: Int?
@@ -58,7 +58,7 @@ enum NoteTemplateEngine {
         var cursor: Int?
         var index = source.startIndex
 
-        func number(_ s: String) -> Int { text.count }
+        var offset = 0
 
         while index < source.endIndex {
             let rest = source[index...]
@@ -68,7 +68,8 @@ enum NoteTemplateEngine {
                 let parts = inner.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
                 let fallback = parts.count > 1 ? String(parts[1]) : String(parts[0])
                 text += fallback
-                fields.append(number(text) - fallback.count ..< number(text))
+                fields.append(offset..<(offset + fallback.utf16.count))
+                offset += fallback.utf16.count
                 index = end.upperBound
                 continue
             }
@@ -77,14 +78,16 @@ enum NoteTemplateEngine {
                 let name = String(rest[rest.index(rest.startIndex, offsetBy: 2)..<end.lowerBound])
                     .trimmingCharacters(in: .whitespaces)
                 if name == "cursor" {
-                    cursor = number(text)
+                    cursor = offset
                 } else if let value = value(for: name, context: context) {
                     text += value
+                    offset += value.utf16.count
                 }
                 index = end.upperBound
                 continue
             }
             text.append(source[index])
+            offset += String(source[index]).utf16.count
             index = source.index(after: index)
         }
         return TemplateExpansion(text: text, fields: fields, cursor: cursor)
@@ -165,7 +168,7 @@ enum NoteTemplateEngine {
             clean.removeSubrange(start.lowerBound..<end.upperBound)
         }
         let stem = NotesStore.noteStem(clean)
-        return stem.isEmpty ? template.name : stem
+        return stem.isEmpty ? NotesStore.noteStem(template.displayName) : stem
     }
 
     private static func dateFormatter(_ format: String) -> DateFormatter {
@@ -182,16 +185,16 @@ enum NoteTemplateEngine {
 struct TemplateFillPlan: Equatable {
     private(set) var fields: [Range<Int>]
     private(set) var index: Int = 0
-    /// 已经离开的字段（用户按 Tab 走过的）不再回跳
-    private(set) var visited: Set<Int> = []
+    private(set) var cursor: Int?
 
     init(expansion: TemplateExpansion) {
         fields = expansion.fields
+        cursor = expansion.cursor
     }
 
-    /// 直接给字段范围（「插入到当前笔记」时按插入点整体偏移用）
     init(fields: [Range<Int>]) {
         self.fields = fields
+        cursor = nil
     }
 
     var current: Range<Int>? {
@@ -201,15 +204,8 @@ struct TemplateFillPlan: Equatable {
 
     var isActive: Bool { !fields.isEmpty }
 
-    /// 下一个字段（⇧Tab 传 -1）；到头返回 nil = 结束填空
     mutating func advance(_ delta: Int = 1) -> Range<Int>? {
-        guard !fields.isEmpty else { return nil }
-        visited.insert(index)
-        var next = index + delta
-        while fields.indices.contains(next), visited.contains(next), fields.count > 1 {
-            next += delta
-            if next < 0 || next >= fields.count { break }
-        }
+        let next = index + delta
         guard fields.indices.contains(next) else { return nil }
         index = next
         return fields[index]
@@ -219,8 +215,11 @@ struct TemplateFillPlan: Equatable {
     /// 编辑点之前的字段不动；包含编辑点的字段按增量伸缩；之后的整体平移。
     mutating func applyEdit(editedRange: Range<Int>, delta: Int) {
         var updated: [Range<Int>] = []
-        for range in fields {
-            if range.upperBound <= editedRange.lowerBound {
+        for (fieldIndex, range) in fields.enumerated() {
+            if fieldIndex == index, editedRange.isEmpty,
+               range.lowerBound <= editedRange.lowerBound, editedRange.lowerBound <= range.upperBound {
+                updated.append(range.lowerBound..<max(range.lowerBound, range.upperBound + delta))
+            } else if range.upperBound <= editedRange.lowerBound {
                 updated.append(range)                                  // 在编辑点之前
             } else if range.lowerBound >= editedRange.upperBound {
                 updated.append((range.lowerBound + delta)..<(range.upperBound + delta))
@@ -232,5 +231,10 @@ struct TemplateFillPlan: Equatable {
             }
         }
         fields = updated
+        if let cursor, cursor >= editedRange.upperBound {
+            self.cursor = cursor + delta
+        } else if let cursor, editedRange.contains(cursor) {
+            self.cursor = editedRange.lowerBound
+        }
     }
 }

@@ -27,7 +27,7 @@ struct SidebarView: View {
     @State private var dropping = false
     /// 折叠目录集：启动默认折叠 source（资源库不打扰浏览）；变更持久化
     @State private var collapsedGroups: Set<String> = []
-    static let collapsKey = "foldedDirs"
+    private var foldKey: String { "foldedDirs." + store.notesDir.standardizedFileURL.path }
     /// 「打开的编辑器」区折叠态（VSCode OPEN EDITORS）
     // 导入（目标选择 / 文件夹拖拽高亮）
     @State private var importPending: [URL] = []
@@ -35,14 +35,6 @@ struct SidebarView: View {
     @State private var folderDropCandidate: String?
 
     /// 左侧竖向功能栏面板
-    enum SidePanel: String {
-        case workspace, market
-    }
-
-    @State private var panel: SidePanel = .workspace
-
-    @State private var showMarket = false
-    /// 视图插件快照：功能栏图标的数据源（扫描完成/启停时刷新，保证渲染依赖明确）
     @State private var viewsSnapshot: [PluginView] = []
     @State private var showFlowchart = false
     @State private var flowSpec: PluginView?
@@ -55,75 +47,6 @@ struct SidebarView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            // VSCode 式竖向功能栏：工作台 / 插件市场（宽面板）/ 设置（底部）
-            VStack(spacing: 3) {
-                activityIcon("folder", _L("工作台", "Workspace"), active: sidebarPanel == "explorer") {
-                    sidebarPanel = "explorer"
-                }
-                // 素材：开/关「工作区上方面板」——侧栏继续留在文件树，不用切走再切回来
-                if viewsSnapshot.contains(where: { $0.type == .assetGrid }) {
-                    activityIcon("photo.on.rectangle", _L("素材（工作区上方）", "Assets (top panel)"),
-                                 active: assetPanelOpen) {
-                        assetPanelOpen.toggle()
-                    }
-                }
-                activityIcon("puzzlepiece.extension", _L("插件市场", "Plugin Market"), active: false) {
-                    PluginManager.shared.scan(workspaceDir: store.notesDir)
-                    showMarket = true
-                }
-                // 流程图（sheet 形态的视图插件）：像插件市场一样弹出大窗口。
-                // 不限定 placement：插件声明变更（main → sheet）时旧包也能正常出图标，
-                // 呈现形态由 app 固定为弹窗，不由声明决定。
-                if let flow = viewsSnapshot.first(where: { $0.type == .flowchart }) {
-                    activityIcon("flowchart", _L("流程图", "Flowchart"), active: showFlowchart) {
-                        flowSpec = flow
-                        showFlowchart = true
-                    }
-                }
-                // 终端面板（底部停靠）：走插件声明，未启用不出现
-                if viewsSnapshot.contains(where: { $0.type == .terminal }) {
-                    activityIcon("terminal", _L("终端", "Terminal"), active: terminalOpen) {
-                        terminalOpen.toggle()
-                        if terminalOpen { TerminalStore.shared.pendingFocus = true }
-                    }
-                }
-                Spacer()
-                if let egg = appAppearance.easterEgg {
-                    Button {
-                        easterEggClicks += 1
-                        if easterEggClicks >= egg.clicks {
-                            easterEggClicks = 0
-                            NotificationCenter.default.post(name: .themeEasterEggTriggered, object: nil)
-                        }
-                    } label: {
-                        ThemeIcon(name: "paw", fallback: "pawprint.fill", size: 16)
-                            .frame(width: 28, height: 28)
-                    }
-                    .buttonStyle(.plain)
-                    .opacity(easterEggClicks > 0 ? 1 : 0.72)
-                    .help(_L("主题彩蛋", "Theme easter egg"))
-                }
-                SettingsLink {
-                    ThemeIcon(name: "gearshape", fallback: "gearshape", size: 16)
-                        .foregroundStyle(Color.secondary)
-                        .frame(width: 28, height: 28)
-                        .background(RoundedRectangle(cornerRadius: 7).fill(Color.clear))
-                }
-                .buttonStyle(.plain)
-                .help(_L("设置", "Settings"))
-            }
-            .padding(.top, 26)   // 避让交通灯（hiddenTitleBar）
-            .padding(.bottom, 8)
-            .frame(width: 36)
-            .background(.quaternary.opacity(0.35))
-            .background {
-                if let surface = appAppearance.surface {
-                    Color(nsColor: surface).opacity(0.85)
-                }
-            }
-
-            Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1)
-
             if sidebarPanel == "assets", let assets = assetPanelSpec {
                 AssetGridView(spec: assets)
                     .environment(store)
@@ -132,16 +55,11 @@ struct SidebarView: View {
                     .environment(store)
             }
         }
-        .frame(minWidth: 110, idealWidth: 170, maxWidth: 420)
+        .frame(minWidth: 180, idealWidth: 222, maxWidth: 420)
         .background {
             if let surface = appAppearance.surface {
                 Color(nsColor: surface)
             }
-        }
-        // 插件市场：居中宽面板（网格 + 详情，App Store 风格）
-        .sheet(isPresented: $showMarket) {
-            PluginMarketView()
-                .environment(store)
         }
         // 流程图：弹窗大窗口（像插件市场），关闭即回主界面
         .sheet(isPresented: $showFlowchart) {
@@ -152,15 +70,7 @@ struct SidebarView: View {
             }
         }
         .onAppear {
-            if let data = UserDefaults.standard.data(forKey: Self.collapsKey),
-               let saved = try? JSONDecoder().decode([String].self, from: data) {
-                collapsedGroups = Set(saved)
-            }
-            // 首次：默认折叠 source 资源库（不打扰浏览）
-            if collapsedGroups.isEmpty {
-                collapsedGroups = ["source"]
-            }
-            persistFoldState()
+            restoreFoldState()
             // 确保插件已扫描（功能栏图标依赖视图快照）
             PluginManager.shared.scan(workspaceDir: store.notesDir)
             viewsSnapshot = PluginManager.shared.allViews()
@@ -169,6 +79,10 @@ struct SidebarView: View {
         // 侧栏在扫描晚于首帧时不会刷新，新插件图标会一直不出现）
         .onReceive(NotificationCenter.default.publisher(for: PluginManager.changedNotification)) { _ in
             viewsSnapshot = PluginManager.shared.allViews()
+        }
+        .onChange(of: store.notesDir) { _, _ in
+            creatingTarget = nil
+            restoreFoldState()
         }
         .onChange(of: collapsedGroups) { _, _ in
             persistFoldState()
@@ -192,8 +106,15 @@ struct SidebarView: View {
             TextField(_LL("文件夹名", "Folder Name"), text: $newCategoryText)
             Button(_LL("确定", "OK")) {
                 if let t = categoryManageTarget {
-                    if !store.renameCategory(t.id, to: newCategoryText) {
-                        store.showHint(_L("已存在同名文件夹", "A folder with the same name already exists"))
+                    if store.renameCategory(t.id, to: newCategoryText) {
+                        let name = newCategoryText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let path = (t.id as NSString).deletingLastPathComponent
+                        let target = path.isEmpty ? name : path + "/" + name
+                        collapsedGroups = Set(collapsedGroups.map { id in
+                            id == t.id || id.hasPrefix(t.id + "/") ? target + String(id.dropFirst(t.id.count)) : id
+                        })
+                    } else {
+                        store.showHint(_L("重命名失败，请检查名称和目录权限", "Rename failed. Check the name and permissions."))
                     }
                 }
                 categoryManageTarget = nil
@@ -312,13 +233,54 @@ struct SidebarView: View {
     // ── 文件面板（VSCode 资源管理器：标题行 + 搜索 + 文件夹树） ──
     private var notesPanel: some View {
         VStack(spacing: 0) {
-            Spacer().frame(height: 26)   // 避让交通灯（hiddenTitleBar），与活动条对齐
             viewTitleRow
             explorerSearch
             Divider()
-            workspaceHeader
+            if store.searchQuery.isEmpty { favoritesSection }
             explorerTree
+            undoToast
             footer
+        }
+    }
+
+    @AppStorage("favoriteSectionExpanded") private var favoriteSectionExpanded = true
+
+    @ViewBuilder
+    private var favoritesSection: some View {
+        let favorites = store.indexedNotes(inOrder: store.favoriteNoteIDs)
+        if !favorites.isEmpty {
+            DisclosureGroup(isExpanded: $favoriteSectionExpanded) {
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(favorites) { note in
+                            Button {
+                                mainViewKind = "editor"
+                                store.openNote(note.id)
+                            } label: {
+                                Label((note.id as NSString).lastPathComponent, systemImage: "star.fill")
+                                    .font(.callout)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 6).padding(.vertical, 4)
+                                    .background(store.loadedNoteID == note.id ? appAppearance.accent.opacity(0.14) : .clear,
+                                                in: RoundedRectangle(cornerRadius: 5))
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(note.id)
+                            .contextMenu {
+                                Button(_L("取消收藏", "Remove from Favorites")) { store.toggleFavorite(note.id) }
+                            }
+                        }
+                    }
+                }
+                .frame(height: min(CGFloat(favorites.count) * 27, 135))
+            } label: {
+                Text(_L("收藏", "Favorites")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            Divider()
         }
     }
 
@@ -345,18 +307,53 @@ struct SidebarView: View {
     private var viewTitleRow: some View {
         VStack(spacing: 6) {
             HStack(spacing: 6) {
-                Text(appAppearance.pluginExperience == "letterpress"
-                     ? "TYPE CASE / 字盘"
-                     : _LL("资源管理器", "Explorer"))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                Text(store.notesDir.lastPathComponent)
+                    .font(.system(size: 14, weight: .semibold))
                     .lineLimit(1)
-                    .tracking(appAppearance.pluginExperience == "letterpress" ? 0.8 : 0)
+                    .layoutPriority(1)
                 Spacer()
+                // 根目录高频动作直接露出；不再要求先展开 ⋯ 菜单。
+                Button { beginCreating("=root") } label: {
+                    Image(systemName: "doc.badge.plus")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 20, height: 18)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help(_L("新建文件", "New File"))
+                Button { beginCreating("=category") } label: {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 20, height: 18)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help(_L("新建文件夹", "New Folder"))
                 Menu {
-                    Button(_L("新建文件", "New Note")) { beginCreating("=root") }
-                    Button(_L("新建文件夹", "New Folder")) { beginCreating("=category") }
+                    Button(_L("切换工作台…", "Switch Workspace…")) { store.chooseNotesDirectory() }
+                    if viewsSnapshot.contains(where: { $0.type == .assetGrid }) {
+                        Button(assetPanelOpen ? _L("隐藏素材", "Hide Assets") : _L("打开素材", "Open Assets")) { assetPanelOpen.toggle() }
+                    }
+                    if viewsSnapshot.contains(where: { $0.type == .terminal }) {
+                        Button(terminalOpen ? _L("隐藏终端", "Hide Terminal") : _L("打开终端", "Open Terminal")) {
+                            terminalOpen.toggle()
+                            if terminalOpen { TerminalStore.shared.pendingFocus = true }
+                        }
+                    }
+                    if let flow = viewsSnapshot.first(where: { $0.type == .flowchart }) {
+                        Button(_L("流程图", "Flowchart")) { flowSpec = flow; showFlowchart = true }
+                    }
+                    if let egg = appAppearance.easterEgg {
+                        Button(_L("主题彩蛋", "Theme Easter Egg")) {
+                            easterEggClicks += 1
+                            if easterEggClicks >= egg.clicks {
+                                easterEggClicks = 0
+                                NotificationCenter.default.post(name: .themeEasterEggTriggered, object: nil)
+                            }
+                        }
+                    }
                     Divider()
+                    Button(_L("刷新文件列表", "Refresh Files")) { store.reloadIndex() }
                     Button(_L("展开全部", "Expand All")) { collapsedGroups.removeAll() }
                     Button(_L("折叠全部", "Collapse All")) { collapsedGroups = Set(store.categories.map(\.id)) }
                     Divider()
@@ -392,60 +389,19 @@ struct SidebarView: View {
         .padding(.bottom, 5)
     }
 
-    /// 工作区区块头（VSCode "WORKSPACE"）：chevron + 小号标题 + hover 时的行内动作（新建/折叠/刷新）
-    @State private var workspaceHover = false
-    private var workspaceHeader: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "chevron.down")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.tertiary)
-            // 工作台目录名（如 origin）替代固定的"文件/File"文本
-            Text(store.notesDir.lastPathComponent)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.tertiary)
-            Spacer()
-            if workspaceHover {
-                Button {
-                    beginCreating("=root")
-                } label: {
-                    Image(systemName: "doc.badge.plus")
-                }
-                .buttonStyle(.borderless)
-                .help(_L("新建文件", "New Note"))
-                Button {
-                    beginCreating("=category")
-                } label: {
-                    Image(systemName: "folder.badge.plus")
-                }
-                .buttonStyle(.borderless)
-                .help(_L("新建文件夹", "New Folder"))
-                Button {
-                    collapsedGroups = Set(store.categories.map(\.id))
-                } label: {
-                    Image(systemName: "square.3.layers.3d.down.right")
-                }
-                .buttonStyle(.borderless)
-                .help(_L("折叠全部", "Collapse All"))
-                Button {
-                    store.reloadIndex()
-                } label: {
-                    Image(systemName: "arrow.counterclockwise")
-                }
-                .buttonStyle(.borderless)
-                .help(_L("刷新", "Refresh"))
-            }
+    /// 折叠态持久化（UserDefaults JSON）
+    private func restoreFoldState() {
+        if let data = UserDefaults.standard.data(forKey: foldKey),
+           let saved = try? JSONDecoder().decode([String].self, from: data) {
+            collapsedGroups = Set(saved)
+        } else {
+            collapsedGroups = ["source"]
         }
-        .font(.caption2)
-        .foregroundStyle(.tertiary)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .onHover { workspaceHover = $0 }
     }
 
-    /// 折叠态持久化（UserDefaults JSON）
     private func persistFoldState() {
         if let data = try? JSONEncoder().encode(collapsedGroups.sorted()) {
-            UserDefaults.standard.set(data, forKey: Self.collapsKey)
+            UserDefaults.standard.set(data, forKey: foldKey)
         }
     }
 
@@ -547,7 +503,6 @@ struct SidebarView: View {
                 rows.insert(.creating(level: level), at: i + 1)
             }
         }
-        let rowsSnapshot = rows // 供闭包捕获
         return TreeTableView(
             rows: rows,
             selected: store.selectedNoteIDs,
@@ -627,14 +582,21 @@ struct SidebarView: View {
         }
         if let row = store.index.first(where: { $0.id == rowID }) {
             menu.addItem(item(_L("打开", "Open"), { store.openNote(rowID) }))
+            let favoriteTitle = store.isFavorite(rowID)
+                ? _L("取消收藏", "Remove from Favorites") : _L("添加收藏", "Add to Favorites")
+            menu.addItem(item(favoriteTitle, { store.toggleFavorite(rowID) }))
             menu.addItem(.separator())
             menu.addItem(item(_L("重命名…", "Rename…"), {
                 renameTarget = row
                 renameText = row.title
             }))
             let moveMenu = NSMenu()
-            for cat in store.categories {
-                moveMenu.addItem(item(cat.name, { store.assignCategory(rowID, cat.id) }))
+            if !row.category.isEmpty {
+                moveMenu.addItem(item(_L("工作台根目录", "Workspace Root"), { store.assignCategory(rowID, "") }))
+                moveMenu.addItem(.separator())
+            }
+            for cat in store.categories where cat.id != row.category {
+                moveMenu.addItem(item(cat.id, { store.assignCategory(rowID, cat.id) }))
             }
             let moveItem = NSMenuItem(title: _L("移动到文件夹", "Move to Folder"), action: nil, keyEquivalent: "")
             moveItem.submenu = moveMenu
@@ -642,7 +604,7 @@ struct SidebarView: View {
             menu.addItem(.separator())
             menu.addItem(item(_L("移到废纸篓", "Move to Trash"), { store.deleteNote(row.id) }))
         } else if let cat = store.categories.first(where: { $0.id == rowID }) {
-            menu.addItem(item(_L("重命名文件夹…", "Rename Folder…"), { categoryManageTarget = cat }))
+            menu.addItem(item(_L("重命名文件夹…", "Rename Folder…"), { newCategoryText = cat.name; categoryManageTarget = cat }))
             menu.addItem(item(_L("新建文件到此文件夹", "New Note in This Folder"), { beginCreating(cat.id) }))
             menu.addItem(.separator())
             menu.addItem(item(_L("删除文件夹（文件移到根目录）", "Delete Folder (Files Move to Root)"), { store.deleteCategory(cat.id) }))
@@ -688,12 +650,10 @@ private final class MenuActionHandler: NSObject {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            Text(store.notesDir.path)
-                .font(.caption2)
+            Image(systemName: "folder")
+                .font(.system(size: 9))
                 .foregroundStyle(.tertiary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .help(_L("文件存储目录", "Note Storage Directory"))
+                .help(store.notesDir.path)
             Spacer()
             if !store.searchQuery.isEmpty {
                 Text(_LL("\(store.filteredIndex.count) / \(store.index.count) 匹配", "\(store.filteredIndex.count) / \(store.index.count) Matching"))
@@ -701,14 +661,15 @@ private final class MenuActionHandler: NSObject {
                     .foregroundStyle(appAppearance.accent)
                     .monospacedDigit()
             } else {
-                Text(_LL("\(store.filteredIndex.count) 篇", "\(store.filteredIndex.count) Notes"))
+                Text("\(store.filteredIndex.count)")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                     .monospacedDigit()
+                    .help(_L("文件数", "File count"))
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
         .overlay(alignment: .top) { Divider() }
     }
 }
@@ -853,21 +814,3 @@ private struct NoteRow: View {
 
 
 /// 功能栏图标按钮（VSCode 风格：选中底 + 提示）
-private extension SidebarView {
-    func activityIcon(_ icon: String, _ title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button {
-            action()
-        } label: {
-            ZStack {
-                RoundedRectangle(cornerRadius: 7)
-                    .fill(active ? appAppearance.accent.opacity(0.16) : Color.clear)
-                    .frame(width: 28, height: 28)
-                ThemeIcon(name: icon, fallback: icon, size: 16)
-                    .foregroundStyle(active ? appAppearance.accent : Color.secondary)
-                    .opacity(active ? 1 : 0.72)
-            }
-        }
-        .buttonStyle(.plain)
-        .help(title)
-    }
-}

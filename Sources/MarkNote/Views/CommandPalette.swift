@@ -4,7 +4,7 @@ import SwiftUI
 /// 1. 输入过滤；2. ↑↓ 选择；3. Enter 执行 / Esc 关闭
 
 struct CommandItem: Identifiable {
-    let id = UUID()
+    var id: String { key }
     /// 稳定键（用于"最近使用"计数持久化）
     let key: String
     let title: String
@@ -17,7 +17,7 @@ struct CommandItem: Identifiable {
 @MainActor
 enum CommandUsage {
     private static let storeKey = "commandUsage"
-    private static var dict: [String: Int] {
+    static var dict: [String: Int] {
         (UserDefaults.standard.dictionary(forKey: storeKey) as? [String: Int]) ?? [:]
     }
 
@@ -99,6 +99,27 @@ enum CommandRegistry {
             })
         }
 
+        let plugins = _L("插件", "Plugins")
+        items.append(CommandItem(key: "plugins.market", title: _L("管理插件", "Manage Plugins"), category: plugins, icon: "puzzlepiece.extension") {
+            NotificationCenter.default.post(name: .openPluginMarketRequested, object: nil)
+        })
+        let views = PluginManager.shared.allViews()
+        let icons: [(PluginViewType, String)] = [
+            (.inspiration, "rectangle.3.group.fill"), (.assetGrid, "square.grid.2x2"),
+            (.collector, "sparkle.magnifyingglass"), (.noteCards, "rectangle.grid.2x2"),
+            (.flowchart, "point.3.connected.trianglepath.dotted"), (.terminal, "terminal")
+        ]
+        for (type, icon) in icons where views.contains(where: { $0.type == type }) {
+            items.append(CommandItem(key: "plugins.open." + type.rawValue, title: type.displayName, category: plugins, icon: icon) {
+                NotificationCenter.default.post(name: .openPluginViewRequested, object: type.rawValue)
+            })
+        }
+        if !PluginManager.shared.allTemplates().isEmpty {
+            items.append(CommandItem(key: "plugins.templates", title: _L("从模板新建", "New from Template"), category: plugins, icon: "doc.badge.plus") {
+                NotificationCenter.default.post(name: .openTemplatePickerRequested, object: nil)
+            })
+        }
+
         // 插件命令（P4：白名单 action 映射到宿主动作）
         let pluginActions: [String: () -> Void] = [
             "newNote": { store.createNote() },
@@ -138,7 +159,8 @@ enum CommandRegistry {
             default: return true
             }
         }
-        return items
+        var seen = Set<String>()
+        return items.filter { seen.insert($0.key).inserted }
     }
 
     static func setMode(_ raw: String) {
@@ -161,20 +183,22 @@ struct CommandPalette: View {
 
     private var filtered: [CommandItem] {
         let q = query.trimmingCharacters(in: .whitespaces)
+        let commands = allCommands
         var list: [CommandItem]
         if q.isEmpty {
-            list = allCommands
+            list = commands
         } else {
             let lower = q.lowercased()
-            list = allCommands.filter {
+            list = commands.filter {
                 $0.title.lowercased().contains(lower) || $0.category.lowercased().contains(lower)
             }
         }
         // 最近使用排序：次数降序；同热度保持原始顺序（稳定）
-        let order = Dictionary(uniqueKeysWithValues: allCommands.enumerated().map { ($0.element.id, $0.offset) })
+        let order = Dictionary(uniqueKeysWithValues: commands.enumerated().map { ($0.element.id, $0.offset) })
+        let usage = CommandUsage.dict
         list.sort { a, b in
-            let ca = CommandUsage.count(a.key)
-            let cb = CommandUsage.count(b.key)
+            let ca = usage[a.key, default: 0]
+            let cb = usage[b.key, default: 0]
             if ca != cb { return ca > cb }
             return (order[a.id] ?? 0) < (order[b.id] ?? 0)
         }
@@ -229,6 +253,7 @@ struct CommandPalette: View {
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(nsColor: .separatorColor), lineWidth: 1))
         .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
         .padding(.top, 48)
+        .onChange(of: query) { _, _ in selection = 0 }
         .onAppear {
             DispatchQueue.main.async { inputFocused = true }
             selection = 0
@@ -241,10 +266,13 @@ struct CommandPalette: View {
     }
 
     private func execute() {
-        guard filtered.indices.contains(selection) else { return }
-        CommandUsage.record(filtered[selection].key)
-        filtered[selection].action()
+        // Recording usage reorders the list. Capture the selected command first.
+        let results = filtered
+        guard results.indices.contains(selection) else { return }
+        let command = results[selection]
         isPresented = false
+        CommandUsage.record(command.key)
+        command.action()
     }
 }
 
@@ -287,7 +315,7 @@ private extension NSAlert {
         a.informativeText = _L("""
 新建文件                          ⌘N
 保存                              ⌘S
-删除选中文件（回收站）              ⌘⌫
+删除选中文件（回收站）              ⌥⌘⌫
 AI 问答面板                        ⌥⌘A
 命令面板                          ⌃⇧P / ⇧⌘P
 视图模式：编辑 / 分屏 / 预览        ⌘1 / ⌘2 / ⌘3
@@ -300,7 +328,7 @@ AI 问答面板                        ⌥⌘A
 """, """
 New File                          ⌘N
 Save                              ⌘S
-Delete Selected File (Trash)      ⌘⌫
+Delete Selected File (Trash)      ⌥⌘⌫
 AI Chat Panel                     ⌥⌘A
 Command Palette                   ⌃⇧P / ⇧⌘P
 View Mode: Editor / Split / Preview  ⌘1 / ⌘2 / ⌘3

@@ -184,7 +184,29 @@ var __isEN = (window.__appLang === 'en');
     });
   }
 
-  function md2html(md) {
+  var sectionLines = [];
+  var followedSection = null;
+  window.resetSectionFollow = function () { followedSection = null; };
+  window.followSourceLine = function (line) {
+    var lo = 0, hi = sectionLines.length;
+    while (lo < hi) {
+      var mid = (lo + hi) >>> 1;
+      if (sectionLines[mid] <= line) lo = mid + 1;
+      else hi = mid;
+    }
+    var index = lo - 1;
+    if (index === followedSection || !sectionLines.length) return index;
+    followedSection = index;
+    if (index < 0) window.scrollTo(0, 0);
+    else {
+      var headings = document.querySelectorAll('#content h1,#content h2,#content h3,#content h4,#content h5,#content h6');
+      if (headings[index]) headings[index].scrollIntoView({block:'start', behavior:'instant'});
+    }
+    return index;
+  };
+
+  function md2html(md, lineOffset) {
+    sectionLines = [];
     if (!md) return '<p></p>';
     md = __beforeRender(md);
     try {
@@ -227,7 +249,12 @@ var __isEN = (window.__appLang === 'en');
       }
       processed = restoreRawCode(processed);
       // 4. 主渲染
-      var h = mdRenderer.render(processed);
+      // 直接复用本次解析的行映射，重名标题、格式化标题和代码围栏都无需按文本猜测。
+      var env = {};
+      var tokens = mdRenderer.parse(processed, env);
+      sectionLines = tokens.filter(function (t) { return t.type === 'heading_open' && t.map; })
+        .map(function (t) { return t.map[0] + 1 + lineOffset; });
+      var h = mdRenderer.renderer.render(tokens, mdRenderer.options, env);
       // 5. 渲染后的附件 <a> 统一装饰为卡片
       if (isMod('attachments')) { h = decorAttachments(h); }
       h = h.replace(/<img /g, '<img loading="lazy" ');
@@ -914,7 +941,9 @@ window.renderMd = function (md, baseDir, opts) {
     // 之前先按「笔记目录」补路径，会把 source/… 拼成 笔记目录/source/…（对不上工作台根）。
     // 模板结构化渲染：先把 front matter 摘出来（md2html 之前），渲染完再插属性卡
     var fm = splitFrontMatter(md);
-    var html = renderMedia(absolutizeAssets(resolveImages(md2html(fixLegacyAssetTargets(fm.body)), null)));
+    if (opts.resetScroll) followedSection = null;
+    var skipped = md.slice(0, md.length - fm.body.length).split('\n').length - 1;
+    var html = renderMedia(absolutizeAssets(resolveImages(md2html(fixLegacyAssetTargets(fm.body), skipped), null)));
     // 标题锚点（anchor）与 [TOC] 目录（toc）独立开关
     if (isMod('anchor') || isMod('toc')) {
       html = anchorize(html);

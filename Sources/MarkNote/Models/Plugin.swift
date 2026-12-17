@@ -80,18 +80,59 @@ struct PluginPackage: Identifiable {
     /// 包内某 kind 内容文件（experts.json / theme.css / filetypes.json / snippets.json）
     var mainURL: URL { dir.appendingPathComponent(mainFile) }
     var mainFile: String = "main.json"
+    /// 可选说明文档相对路径（来自 manifest.readme；缺失时尝试 README.md）
+    var readmeFile: String?
 
     static func placeholder(id: String, name: String, version: String, kind: PluginKind,
                             desc: String, features: [String], author: String, minAppVersion: String,
                             iconSymbol: String, dir: URL, isGlobal: Bool, enabled: Bool,
-                            nameEn: String? = nil, descEn: String? = nil, featuresEn: [String]? = nil) -> PluginPackage {
+                            nameEn: String? = nil, descEn: String? = nil, featuresEn: [String]? = nil,
+                            readmeFile: String? = nil) -> PluginPackage {
         var p = PluginPackage(id: id, name: name, version: version, kind: kind,
                               desc: desc, features: features, author: author,
                               minAppVersion: minAppVersion, iconSymbol: iconSymbol,
                               dir: dir, isGlobal: isGlobal, enabled: enabled,
-                              nameEn: nameEn, descEn: descEn, featuresEn: featuresEn)
+                              nameEn: nameEn, descEn: descEn, featuresEn: featuresEn,
+                              readmeFile: readmeFile)
         p.mainFile = "main.json"
         return p
+    }
+
+    /// 解析包内安全的 README 文件路径（阻止越界或符号链接逃逸）
+    var readmeURL: URL? {
+        let root = dir.resolvingSymlinksInPath().standardizedFileURL
+        let candidates = [readmeFile?.trimmed, "README.md", "readme.md"]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty && !$0.hasPrefix("/") }
+        for rel in candidates {
+            let url = dir.appendingPathComponent(rel).resolvingSymlinksInPath().standardizedFileURL
+            if url.path.hasPrefix(root.path + "/"),
+               (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true {
+                return url
+            }
+        }
+        return nil
+    }
+
+    /// 读取包内 README 文本（限制最大字节数，避免大文件卡顿 UI）
+    func loadReadme(maxBytes: Int = 128 * 1024) -> String? {
+        guard let url = readmeURL,
+              let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let data = handle.readData(ofLength: maxBytes + 1)
+        let truncated = data.count > maxBytes
+        let slice = truncated ? data.prefix(maxBytes) : data
+        var decoded: String?
+        for drop in 0...min(3, slice.count) {
+            if let s = String(data: slice.dropLast(drop), encoding: .utf8) {
+                decoded = s
+                break
+            }
+        }
+        guard let text = decoded else { return nil }
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        return truncated ? clean + "\n\n…" : clean
     }
 
     /// 各类默认图标（manifest 未指定时）
@@ -263,6 +304,7 @@ enum PluginViewType: String, Codable, CaseIterable {
     case noteCards
     case assetGrid
     case collector
+    case inspiration
     case flowchart
     case terminal
 
@@ -270,6 +312,7 @@ enum PluginViewType: String, Codable, CaseIterable {
         switch self {
         case .noteCards: return _L("卡片墙", "Note Cards")
         case .assetGrid: return _L("素材网格", "Asset Grid")
+        case .inspiration: return _L("灵感板", "Inspiration Boards")
         case .collector: return _L("素材采集", "Asset Collector")
         case .flowchart: return _L("流程图", "Flowchart")
         case .terminal: return _L("终端", "Terminal")
@@ -322,12 +365,14 @@ struct ViewSpec: Codable {
 struct PluginView: Identifiable {
     let id: String
     let name: String
+    var nameEn: String? = nil
     let type: PluginViewType
     let scope: PluginViewScope
     let placement: PluginViewPlacement
     let options: PluginViewOptions
     let dir: String
 
+    var displayName: String { AppLanguage.isEnglish ? (nameEn ?? name) : name }
     var previewLines: Int { max(1, min(20, options.previewLines ?? 6)) }
 }
 
@@ -338,4 +383,42 @@ struct PluginCommand: Identifiable {
     let icon: String
     let category: String
     let actionID: String
+}
+
+/// 单个插件包的静态检查与内容摘要（供插件管理详情页展示，无论包是否已启用）
+struct PluginInspection {
+    struct ThemeSummary: Identifiable {
+        let id: String
+        let fullThemeID: String
+        let name: String
+        let desc: String
+        let swatchHex: String
+        let fonts: [String]
+        let glass: Double
+        let experience: String?
+        let hasEasterEgg: Bool
+        let motionEffects: Int
+        let isActive: Bool
+    }
+
+    struct ViewSummary: Identifiable {
+        let id: String
+        let displayName: String
+        let type: PluginViewType
+        let scope: PluginViewScope
+        let placement: PluginViewPlacement
+    }
+
+    struct TemplateSummary: Identifiable {
+        let id: String
+        let name: String
+        let category: String
+        let desc: String
+    }
+
+    var issues: [String] = []
+    var themeSummaries: [ThemeSummary] = []
+    var viewSummaries: [ViewSummary] = []
+    var templateSummaries: [TemplateSummary] = []
+    var itemLabels: [String] = []
 }

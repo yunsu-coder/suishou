@@ -233,6 +233,25 @@ final class CodeHighlightTests: XCTestCase {
         XCTAssertTrue(has(py, .escape, "\\n"), "Python 字符串里的转义同样上色")
     }
 
+    func testVariablesAndMembersAddReadableColorLayers() {
+        let src = "double ans = 1;\nstd::cout << std::endl;\n"
+        let t = tokens(src, ext: "cpp")
+        XCTAssertTrue(has(t, .variable, "ans"), "赋值左侧变量应有独立颜色")
+        XCTAssertTrue(has(t, .property, "cout"), "命名空间成员应有属性色")
+        XCTAssertTrue(has(t, .property, "endl"), "命名空间成员应有属性色")
+    }
+
+    @MainActor
+    func testDiagnosticsUseVisibleUnderlineAndTint() {
+        let tv = MarkdownTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
+        tv.string = "unknown_name"
+        tv.setDiagnostics([(NSRange(location: 0, length: 12), 1)])
+        let attrs = tv.textStorage?.attributes(at: 0, effectiveRange: nil) ?? [:]
+        XCTAssertNotNil(attrs[.underlineStyle])
+        XCTAssertNotNil(attrs[.underlineColor])
+        XCTAssertNotNil(attrs[.backgroundColor], "错误应带轻微底色，而不是只靠细线")
+    }
+
     /// 大文件不能把输入卡死：40 万字符内单遍扫描要够快（后台队列跑，这里给宽松上限）
     func testLargeFileTokenizePerformance() {
         let unit = "int add(int a, int b) { return a + b; }  // 注释\n"

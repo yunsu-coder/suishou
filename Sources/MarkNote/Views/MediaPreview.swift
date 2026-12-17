@@ -40,13 +40,17 @@ struct MediaPreviewSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var zoom: CGFloat = 1
+    @State private var followsWindow = true
+    @State private var magnificationStart: CGFloat?
+    @State private var finishedLoading = false
+    @State private var attempt = 0
     @State private var natural: CGSize?
     @State private var loaded: NSImage?
     @State private var fitScale: CGFloat = 1
     @State private var resolvingPlayable = false
     @State private var resolvedPlayable: URL?
     /// 取到本地的预览播片（B 站直链要带 Referer，系统播放器不带 → 先下临时文件再播）
-    @State private var localPlayback: URL?
+    @State private var temporaryPlayback: URL?
     @State private var preparingPlayback = false
     /// 本地化下载进度（nil = 总长未知 → 流动条）
     @State private var playbackSample: DownloadProgressSample?
@@ -60,13 +64,20 @@ struct MediaPreviewSheet: View {
         }
         .frame(minWidth: 880, minHeight: 620)
         .background(Color(nsColor: appAppearance.editorBackground))
-        .task {
+        .task(id: attempt) {
+            finishedLoading = false
             await loadImage()
+            guard !Task.isCancelled else { return }
             await resolvePlayableIfNeeded()
+            guard !Task.isCancelled else { return }
             await prepareLocalPlayback()
+            if !Task.isCancelled { finishedLoading = true }
         }
         .onDisappear {
-            if let localPlayback { try? FileManager.default.removeItem(at: localPlayback) }
+            if let temporaryPlayback {
+                try? FileManager.default.removeItem(at: temporaryPlayback)
+                self.temporaryPlayback = nil
+            }
         }
     }
 
@@ -132,19 +143,25 @@ struct MediaPreviewSheet: View {
     /// 能播就播：优先用「带请求头下好的本地副本」，本地方案失败再退回直链
     private func prepareLocalPlayback() async {
         guard let direct = videoURL ?? resolvedPlayable else { return }
-        if direct.isFileURL { localPlayback = direct; return }
+        // The player can read originals directly. Only a downloaded preview belongs to us.
+        guard !direct.isFileURL, !Task.isCancelled else { return }
         preparingPlayback = true
         playbackSample = nil
         // 下载回调在后台线程 → 切回主线程刷进度条
-        localPlayback = await CollectorVideoResolver.downloadForPreview(direct, referer: pageURL) { s in
+        let downloaded = await CollectorVideoResolver.downloadForPreview(direct, referer: pageURL) { s in
             Task { @MainActor in playbackSample = s }
         }
+        if Task.isCancelled {
+            if let downloaded { try? FileManager.default.removeItem(at: downloaded) }
+            return
+        }
+        temporaryPlayback = downloaded
         preparingPlayback = false
     }
 
     @ViewBuilder
     private var content: some View {
-        if let local = localPlayback {
+        if let local = temporaryPlayback {
             MediaPlayerBox(url: local)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.black.opacity(0.92))
@@ -206,17 +223,45 @@ struct MediaPreviewSheet: View {
                             .frame(width: (natural?.width ?? loaded.size.width) * zoom,
                                    height: (natural?.height ?? loaded.size.height) * zoom)
                             .padding(12)
+                            .frame(minWidth: geo.size.width, minHeight: geo.size.height)
+                            .contentShape(Rectangle())
+                            .onTapGesture(count: 2) {
+                                if followsWindow { setZoom(1) } else { fitWindow() }
+                            }
                     }
-                    .onAppear { fitScale = fit(for: geo.size) ; zoom = fitScale }
+                    .simultaneousGesture(MagnifyGesture()
+                        .onChanged { value in
+                            if magnificationStart == nil { magnificationStart = zoom }
+                            setZoom((magnificationStart ?? zoom) * value.magnification)
+                        }
+                        .onEnded { _ in magnificationStart = nil })
+                    .onAppear {
+                        fitScale = fit(for: geo.size)
+                        fitWindow()
+                    }
                     .onChange(of: geo.size) { _, size in
                         fitScale = fit(for: size)
                         // 还没手动缩放过 → 一直保持「适应窗口」
-                        if abs(zoom - fitScale) < 0.0001 || zoom == 1 { zoom = fitScale }
+                        if followsWindow { zoom = fitScale }
                     }
                 }
             }
             Divider()
             zoomBar
+        } else if finishedLoading {
+            VStack(spacing: 12) {
+                Image(systemName: "photo.badge.exclamationmark").font(.largeTitle)
+                Text(_L("无法载入预览", "Preview unavailable")).font(.headline)
+                HStack {
+                    Button(_L("重试", "Retry")) { attempt += 1 }
+                    if let imageURL, imageURL.isFileURL {
+                        Button(_L("在 Finder 中显示", "Reveal in Finder")) {
+                            NSWorkspace.shared.activateFileViewerSelecting([imageURL])
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             VStack(spacing: 10) {
                 ProgressView().controlSize(.small)
@@ -228,22 +273,36 @@ struct MediaPreviewSheet: View {
         }
     }
 
+    private func setZoom(_ value: CGFloat) {
+        followsWindow = false
+        zoom = min(8, max(min(fitScale, 0.05), value))
+    }
+
+    private func fitWindow() {
+        followsWindow = true
+        zoom = fitScale
+    }
+
     private var zoomBar: some View {
         HStack(spacing: 10) {
-            Image(systemName: "minus.magnifyingglass").foregroundStyle(.secondary)
+            Button { setZoom(zoom / 1.25) } label: { Image(systemName: "minus.magnifyingglass") }
+                .buttonStyle(.plain).keyboardShortcut("-", modifiers: .command)
             Slider(value: Binding(get: { Double(zoom) },
-                                  set: { zoom = CGFloat($0) }), in: 0.2...4)
+                                  set: { setZoom(CGFloat($0)) }), in: Double(min(0.05, fitScale, zoom))...8)
                 .frame(width: 200)
-            Image(systemName: "plus.magnifyingglass").foregroundStyle(.secondary)
+            Button { setZoom(zoom * 1.25) } label: { Image(systemName: "plus.magnifyingglass") }
+                .buttonStyle(.plain).keyboardShortcut("=", modifiers: .command)
             Text("\(Int((zoom * 100).rounded()))%")
                 .font(.system(size: 11).monospacedDigit())
                 .foregroundStyle(.secondary)
                 .frame(width: 46, alignment: .trailing)
-            Button(_L("适应窗口", "Fit")) { zoom = fitScale }
+            Button(_L("适应窗口", "Fit")) { fitWindow() }
                 .controlSize(.small)
-            Button("100%") { zoom = 1 }
+            Button("100%") { setZoom(1) }
                 .controlSize(.small)
             Spacer()
+            Text(_L("双击切换适应与 100% · 双指缩放", "Double-click to fit or view at 100% · Pinch to zoom"))
+                .font(.caption).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -251,13 +310,13 @@ struct MediaPreviewSheet: View {
 
     private func fit(for size: CGSize) -> CGFloat {
         guard let natural, natural.width > 1, natural.height > 1 else { return 1 }
-        return min((size.width - 28) / natural.width, (size.height - 28) / natural.height)
+        return max(0.001, min(8, (size.width - 28) / natural.width, (size.height - 28) / natural.height))
     }
 
     private func loadImage() async {
         guard let imageURL else { return }
         if imageURL.isFileURL {
-            guard let img = NSImage(contentsOf: imageURL) else { return }
+            guard let img = await AssetThumbnail.image(for: imageURL, maxPixel: 4096) else { return }
             loaded = img
             natural = img.pixelSize ?? img.size
             return

@@ -5,6 +5,16 @@ import WebKit
 /// 主界面 —— NavigationSplitView：侧边栏（列表/搜索/分类）+ 分屏编辑器
 struct ContentView: View {
     @Environment(NotesStore.self) private var store
+    @State private var showPlugins = false
+    @State private var showTemplates = false
+    @State private var templates: [NoteTemplate] = []
+    @State private var workspaceTools: [PluginView] = []
+    @State private var activeFlowchart: PluginView?
+    @State private var showCollector = false
+    @State private var showInspiration = false
+    @AppStorage("assetTopPanelOpen") private var workspaceAssetsOpen = false
+    @AppStorage("terminalPanelOpen") private var workspaceTerminalOpen = false
+    @AppStorage("editorModeCode") private var codeMode = EditorMode.editor.rawValue
     @State private var showVersions = false
     @State private var showExportMenu = false
     @State private var showPalette = false
@@ -24,9 +34,9 @@ struct ContentView: View {
     @State private var readerTopZone = false
     @State private var readerMouseMonitor: Any?
     /// 资源管理器宽度（拖拽手柄调整；拖动期走内存草稿，松手才落盘防抖）
-    @AppStorage("explorerWidth") private var explorerWidthStored = 170.0
+    @AppStorage("explorerWidth") private var explorerWidthStored = 222.0
     @State private var explorerWidthDraft: Double?
-    private var explorerWidth: Double { explorerWidthDraft ?? explorerWidthStored }
+    private var explorerWidth: Double { max(180, explorerWidthDraft ?? explorerWidthStored) }
     /// ⌃+滚动 分层缩放监视器（与设置页同键；本窗口级别的作用目标也在此裁决）
     @State private var ctrlScrollMonitor: Any?
     /// ⇧⌘/ 反缩进监视器：该键被系统「帮助搜索」以菜单级 keyEquivalent 占用（非菜单项，剥不掉）
@@ -127,6 +137,21 @@ struct ContentView: View {
         // 阅读专注态 overlay 单独挂一层（body 保持极简：整链过长会让 Swift 类型检查超时）
         mainContentInner
             .overlay(alignment: .top) { readerOverlay }
+            .sheet(isPresented: $showInspiration) {
+                InspirationBoardView().environment(store)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .openPluginViewRequested)) { event in
+                if let raw = event.object as? String, let type = PluginViewType(rawValue: raw) {
+                    openPluginView(type)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .openTemplatePickerRequested)) { _ in
+                syncPluginState()
+                if !templates.isEmpty { showTemplates = true }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .openPluginMarketRequested)) { _ in
+                showPlugins = true
+            }
             .sheet(isPresented: $store.pendingSourceSetup) {
                 SourceSetupSheet().environment(store)
             }
@@ -151,54 +176,79 @@ struct ContentView: View {
         @Bindable var store = store
         // 自绘三栏（macOS 26 NavigationSplitView 侧栏会悬浮覆盖内容 —— (b) 叠盖 bug 的病根，
         // 放弃系统分栏，改为可控 HStack；⌘B 切换侧栏见菜单项）
-        HStack(spacing: 0) {
-            if !sidebarHidden && !readerFocus {
-                SidebarView(showVersions: $showVersions)
-                    .frame(width: explorerWidth)
-                    .transition(.move(edge: .leading).combined(with: .opacity))
-                // 分隔线即拖拽手柄（与素材/终端面板同款：整条线可拖 / hover 高亮 / 双击复位）
-                PanelResizeHandle(value: Binding(
-                        get: { explorerWidth },
-                    set: { v in
-                        withAnimation(AppMotion.liveResize(reduceMotionSide)) { explorerWidthDraft = v }
-                    }),
-                    minValue: 110, maxValue: 420, defaultValue: 170,
-                    axis: .horizontal,
-                    onCommit: {
-                        if let d = explorerWidthDraft { explorerWidthStored = d; explorerWidthDraft = nil }
-                    },
-                    help: _L("拖动调整资源管理器宽度，双击复位到 170",
-                             "Drag to resize the explorer, double-click to reset (170)"))
-                    .transition(.opacity)
+        VStack(spacing: 0) {
+            if !readerFocus {
+                workspaceToolbar
+                Divider()
             }
-            // 侧栏显隐按钮已并入编辑器标题栏最左侧（.toggleSidebarRequested 通知）
-            // 编辑器 + AI 停靠面板（VSCode Copilot 范式：右侧副栏，可拖分栏调整宽度）
-            HSplitView {
-                if mainViewKind == "cards", let cards = cardsView {
-                    NoteCardsView(spec: cards) { id in
-                        mainViewKind = "editor"
-                        store.selectedNoteID = id
-                        store.openNote(id)
-                    }
-                    .environment(store)
-                    .frame(minWidth: 560)
-                } else {
-                    EditorView(showVersions: $showVersions, readerFocus: readerFocus)
-                        .frame(minWidth: 560)
+            HStack(spacing: 0) {
+                if !sidebarHidden && !readerFocus {
+                    SidebarView(showVersions: $showVersions)
+                        .frame(width: explorerWidth)
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                    // 分隔线即拖拽手柄（与素材/终端面板同款：整条线可拖 / hover 高亮 / 双击复位）
+                    PanelResizeHandle(value: Binding(
+                            get: { explorerWidth },
+                        set: { v in
+                            withAnimation(AppMotion.liveResize(reduceMotionSide)) { explorerWidthDraft = v }
+                        }),
+                        minValue: 180, maxValue: 420, defaultValue: 222,
+                        axis: .horizontal,
+                        onCommit: {
+                            if let d = explorerWidthDraft { explorerWidthStored = d; explorerWidthDraft = nil }
+                        },
+                        help: _L("拖动调整资源管理器宽度，双击复位到 222",
+                                 "Drag to resize the explorer, double-click to reset (222)"))
+                        .transition(.opacity)
                 }
-                if aiPanelVisible && !readerFocus {
-                    AIPanelView()
+                // 编辑器 + AI 停靠面板（VSCode Copilot 范式：右侧副栏，可拖分栏调整宽度）
+                HSplitView {
+                    if mainViewKind == "cards", let cards = cardsView {
+                        NoteCardsView(spec: cards) { id in
+                            mainViewKind = "editor"
+                            store.openNote(id)
+                        }
                         .environment(store)
-                        .environment(aiModel)
-                        .frame(minWidth: 300, idealWidth: 380, maxWidth: 480)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                        .frame(minWidth: 560)
+                    } else {
+                        EditorView(showVersions: $showVersions, readerFocus: readerFocus, workspaceTools: workspaceTools)
+                            .frame(minWidth: 560)
+                    }
+                    if aiPanelVisible && !readerFocus {
+                        AIPanelView()
+                            .environment(store)
+                            .environment(aiModel)
+                            .frame(minWidth: 300, idealWidth: 380, maxWidth: 480)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
                 }
+                .animation(AppMotion.panel(reduceMotionSide), value: sidebarHidden)
+                .animation(AppMotion.panel(reduceMotionSide), value: aiPanelVisible)
             }
-            .animation(AppMotion.panel(reduceMotionSide), value: sidebarHidden)
-            .animation(AppMotion.panel(reduceMotionSide), value: aiPanelVisible)
         }
-        // 主题氛围特效（按 motion 配置组合；减少动态效果时自动关闭）
-        .background { ThemeAmbientLayer() }
+        .sheet(isPresented: $showTemplates) {
+            TemplatePickerView(templates: templates) { template, context, filename in
+                guard store.createNoteFromTemplate(template, context: context, filename: filename) != nil else { return false }
+                mainViewKind = "editor"
+                if mode == EditorMode.preview.rawValue { mode = EditorMode.split.rawValue }
+                return true
+            }
+        }
+        .sheet(isPresented: $showCollector) {
+            CollectorView(revealAssets: workspaceTools.contains(where: { $0.type == .assetGrid }) ? revealCollectedAssets : nil)
+                .environment(store)
+        }
+        .sheet(isPresented: $showPlugins) {
+            PluginMarketView().environment(store)
+        }
+        .sheet(isPresented: Binding(get: { activeFlowchart != nil },
+                                    set: { if !$0 { activeFlowchart = nil } })) {
+            if let activeFlowchart {
+                FlowchartView(spec: activeFlowchart)
+                    .environment(store)
+                    .frame(width: 1180, height: 780)
+            }
+        }
         // 插件主题窗口底色（内置主题为 nil，保持系统外观）
         .background {
             if let bg = appAppearance.windowBackground {
@@ -218,6 +268,124 @@ struct ContentView: View {
         }
         .background(Glass.Window(enabled: appAppearance.glass > 0, backgroundColor: appAppearance.windowBackground))
         .navigationSplitViewStyle(.balanced)
+    }
+
+    private var workspaceToolbar: some View {
+        HStack(spacing: 12) {
+            if appAppearance.pluginThemeID == MauveDusk.id {
+                MauveDuskMark(size: 25)
+                    .accessibilityLabel(_L("随手", "MarkNote"))
+            }
+            Button { sidebarHidden.toggle() } label: {
+                Image(systemName: "sidebar.left").frame(width: 24, height: 24)
+            }
+            .help(_L("切换文件栏", "Toggle Sidebar"))
+            Button { showQuickOpen = true } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                    Text(_L("打开笔记", "Open Note"))
+                    Spacer(minLength: 8)
+                    Text("⌘P").foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 10).frame(width: 174, height: 29)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+            }
+            .foregroundStyle(.secondary)
+
+            Spacer(minLength: 4)
+            if store.loadedNoteID != nil && store.previewMedium == nil && !(mainViewKind == "cards" && cardsView != nil) {
+                editorModePicker
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 3) {
+                Button { mainViewKind = "editor"; store.createNote() } label: {
+                    Image(systemName: "square.and.pencil").frame(width: 24, height: 24)
+                }
+                .help(_L("新建空白笔记", "New Blank Note"))
+                if !templates.isEmpty {
+                    Button { showTemplates = true } label: {
+                        Image(systemName: "chevron.down").font(.caption2)
+                            .frame(width: 16, height: 24)
+                    }
+                    .help(_L("从模板新建", "New from Template"))
+                    .accessibilityLabel(_L("从模板新建", "New from Template"))
+                }
+            }
+            Button { aiPanelVisible.toggle() } label: {
+                Image(systemName: "sparkles").frame(width: 24, height: 24)
+                    .foregroundStyle(aiPanelVisible ? appAppearance.accent : Color.primary)
+            }
+            .help(_L("AI 助手", "AI Assistant"))
+            pluginToolsMenu
+            SettingsLink { Image(systemName: "gearshape").frame(width: 24, height: 24) }
+                .help(_L("设置", "Settings"))
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 13, weight: .medium))
+        .padding(.leading, 84)
+        .padding(.trailing, 16)
+        .frame(height: 50)
+        .background {
+            if appAppearance.pluginThemeID == MauveDusk.id, let surface = appAppearance.surface {
+                Color(nsColor: surface)
+            } else {
+                Rectangle().fill(.bar)
+            }
+        }
+    }
+
+    private var pluginToolsMenu: some View {
+        Menu {
+            if workspaceTools.contains(where: { $0.type == .assetGrid }) {
+                Toggle(_L("素材面板", "Assets Panel"), isOn: Binding(
+                    get: { workspaceAssetsOpen && mainViewKind != "cards" },
+                    set: { open in
+                        workspaceAssetsOpen = open
+                        if open { mainViewKind = "editor" }
+                    }
+                ))
+            }
+            if workspaceTools.contains(where: { $0.type == .terminal }) {
+                Toggle(_L("终端", "Terminal"), isOn: Binding(
+                    get: { workspaceTerminalOpen && mainViewKind != "cards" },
+                    set: { open in
+                        workspaceTerminalOpen = open
+                        if open {
+                            mainViewKind = "editor"
+                            TerminalStore.shared.pendingFocus = true
+                        }
+                    }
+                ))
+            }
+            if workspaceTools.contains(where: { $0.type == .collector }) {
+                Button(_L("素材采集", "Asset Collector")) { showCollector = true }
+            }
+            if workspaceTools.contains(where: { $0.type == .inspiration }) {
+                Button(_L("灵感板", "Inspiration Boards")) { showInspiration = true }
+            }
+            if let flow = workspaceTools.first(where: { $0.type == .flowchart }) {
+                Button(_L("流程图", "Flowchart")) { activeFlowchart = flow }
+            }
+            if !workspaceTools.isEmpty { Divider() }
+            Button(_L("管理插件…", "Manage Plugins…")) { showPlugins = true }
+        } label: {
+            Image(systemName: "puzzlepiece.extension").frame(width: 24, height: 24)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help(_L("插件与工作工具", "Plugins and Workspace Tools"))
+    }
+
+    private var editorModePicker: some View {
+        Picker(_L("显示模式", "View Mode"),
+               selection: EditorView.isCodeNote(store.loadedNoteID) ? $codeMode : $mode) {
+            Text(_L("编辑", "Edit")).tag(EditorMode.editor.rawValue)
+            Text(_L("分屏", "Split")).tag(EditorMode.split.rawValue)
+            Text(_L("预览", "Preview")).tag(EditorMode.preview.rawValue)
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .frame(width: 172)
     }
 
     /// 三段拆分之「外观 / 身份 / 导入入口」
@@ -243,9 +411,7 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: PluginManager.changedNotification)) { _ in
             syncPluginState()
         }
-        .onAppear {
-            cardsView = PluginManager.shared.mainAreaView(type: .noteCards)
-        }
+        .onAppear { syncPluginState() }
     }
 
     /// 三段拆分之「事件监听 / 浮层 / 生命周期」
@@ -281,17 +447,11 @@ struct ContentView: View {
                     .transition(.opacity)
             }
         }
-        // 轻提示 Toast：点击屏幕任意处关闭，或 3.5 秒自动消失
-        .overlay {
-            if store.hintMessage != nil {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture { store.hideHint() }
-            }
-        }
+        // 仅提示本身接受点击，避免透明遮罩吞掉下一次编辑或切换。
         .overlay(alignment: .top) {
             if let hint = store.hintMessage {
                 HintToast(text: hint)
+                    .onTapGesture { store.hideHint() }
                     .id(store.hintToken)
                     .padding(.top, 12)
                     .transition(.scale(scale: 0.94)
@@ -381,7 +541,32 @@ struct ContentView: View {
     }
 
     /// 插件启用 / 切换后的状态同步（独立函数化：内联在 onReceive 闭包里类型检查超时）
+    private func openPluginView(_ type: PluginViewType) {
+        syncPluginState()
+        guard PluginManager.shared.allViews().contains(where: { $0.type == type }) else { return }
+        if readerFocus { exitReaderFocus() }
+        switch type {
+        case .noteCards: mainViewKind = "cards"
+        case .assetGrid: mainViewKind = "editor"; workspaceAssetsOpen = true
+        case .terminal: mainViewKind = "editor"; workspaceTerminalOpen = true; TerminalStore.shared.pendingFocus = true
+        case .collector: showCollector = true
+        case .inspiration: showInspiration = true
+        case .flowchart: activeFlowchart = workspaceTools.first { $0.type == .flowchart }
+        }
+    }
+
     private func syncPluginState() {
+        templates = PluginManager.shared.allTemplates()
+        workspaceTools = PluginManager.shared.allViews().filter {
+            [.assetGrid, .terminal, .collector, .inspiration, .flowchart].contains($0.type)
+        }
+        if !workspaceTools.contains(where: { $0.type == .assetGrid }) { workspaceAssetsOpen = false }
+        if !workspaceTools.contains(where: { $0.type == .terminal }) { workspaceTerminalOpen = false }
+        if !workspaceTools.contains(where: { $0.type == .inspiration }) { showInspiration = false }
+        if !workspaceTools.contains(where: { $0.type == .collector }) { showCollector = false }
+        if let activeFlowchart, !workspaceTools.contains(where: { $0.id == activeFlowchart.id }) {
+            self.activeFlowchart = nil
+        }
         pluginThemeToken = PluginManager.shared.enabledTheme()?.id ?? "-"
         let hadCards = cardsView != nil
         cardsView = PluginManager.shared.mainAreaView(type: .noteCards)
@@ -427,6 +612,13 @@ struct ContentView: View {
     }
 
     // MARK: - 阅读专注态
+
+    private func revealCollectedAssets(_ paths: Set<String>) {
+        store.pendingAssetBatch = .init(root: store.notesDir, paths: paths)
+        if readerFocus { exitReaderFocus() }
+        mainViewKind = "editor"
+        workspaceAssetsOpen = true
+    }
 
     private func toggleReaderFocus() {
         if readerFocus { exitReaderFocus() }
@@ -515,28 +707,112 @@ struct ContentView: View {
     }
 }
 
-/// 文件未选择 / 数据目录为空的占位视图
-struct EmptyStateView: View {
-    @Environment(NotesStore.self) private var store
+private struct MauveDuskMark: View {
+    let size: CGFloat
+
     var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "note.text")
-                .font(.system(size: 52))
-                .foregroundStyle(.quaternary)
-            Text(_LL("无选中文件", "No Note Selected"))
-                .font(.title3.weight(.semibold))
-            Text(_LL("左侧选择一篇文件，或新建一篇（⌘N）", "Select a note on the left, or create a new one (⌘N)"))
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            if store.selectedNoteID == nil && store.filteredIndex.isEmpty {
-                Button(_LL("新建第一篇文件", "Create First Note")) { store.createNote() }
-                    .buttonStyle(.borderedProminent)
-            }
+        ZStack(alignment: .bottomTrailing) {
+            RoundedRectangle(cornerRadius: size * 0.26)
+                .fill(Color(red: 0.28, green: 0.15, blue: 0.35))
+            Image(systemName: "book.closed")
+                .font(.system(size: size * 0.49, weight: .medium))
+                .foregroundStyle(Color(red: 1, green: 0.97, blue: 0.92))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Circle()
+                .fill(Color(red: 0.91, green: 0.62, blue: 0.47))
+                .frame(width: size * 0.13, height: size * 0.13)
+                .padding(size * 0.16)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }
 
+struct EmptyStateView: View {
+    @Environment(NotesStore.self) private var store
+
+    var body: some View {
+        if appAppearance.pluginThemeID == MauveDusk.id, let artwork = MauveDusk.artwork {
+            illustratedWelcome(artwork)
+        } else {
+            VStack(spacing: 16) {
+                Image(systemName: "note.text").font(.system(size: 44)).foregroundStyle(.tertiary)
+                Text(_L("打开一篇笔记", "Open a Note"))
+                    .font(.system(size: 30, weight: .semibold, design: .serif))
+                actions
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func illustratedWelcome(_ artwork: NSImage) -> some View {
+        GeometryReader { proxy in
+            let cardWidth = min(880, max(250, proxy.size.width - 64))
+            let imageHeight = min(370, max(130, (proxy.size.height - 190) * 0.76))
+            VStack(alignment: .leading, spacing: 0) {
+                Image(nsImage: artwork)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: cardWidth, height: imageHeight)
+                    .clipped()
+                    .accessibilityHidden(true)
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 20) {
+                        title
+                        Spacer(minLength: 10)
+                        actions
+                    }
+                    VStack(alignment: .leading, spacing: 15) {
+                        title
+                        actions
+                    }
+                }
+                .padding(.horizontal, 22)
+                .padding(.vertical, 18)
+                .frame(width: cardWidth, alignment: .leading)
+                .background(Color(nsColor: appAppearance.editorBackground))
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16)
+                    .strokeBorder(appAppearance.accent.opacity(0.18))
+            }
+            .shadow(color: appAppearance.accent.opacity(0.11), radius: 24, x: 0, y: 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(Color(nsColor: appAppearance.surface ?? appAppearance.editorBackground))
+    }
+
+    private var title: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(_L("暮紫 · 随手", "Mauve Dusk · MarkNote"))
+                .font(.system(size: 26, weight: .semibold, design: .serif))
+                .foregroundStyle(Color(nsColor: appAppearance.editorForeground))
+            Text(store.notesDir.lastPathComponent)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    private var actions: some View {
+        HStack(spacing: 10) {
+            Button {
+                NotificationCenter.default.post(name: .quickOpenRequested, object: nil)
+            } label: {
+                Label(_L("快速打开", "Quick Open"), systemImage: "magnifyingglass")
+            }
+            .buttonStyle(.bordered)
+
+            Button { store.createNote() } label: {
+                Label(_L("新建笔记", "New Note"), systemImage: "plus")
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .controlSize(.large)
+    }
+}
 
 /// 阅读专注态的顶部退出条（独立小视图：内联在 ContentView 会让类型检查超时）。
 /// 顶部 8pt 热区滑出；鼠标离开热区与条本身 → 自动收起。

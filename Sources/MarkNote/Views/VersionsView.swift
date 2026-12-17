@@ -9,12 +9,17 @@ struct VersionsView: View {
     @State private var versions: [NotesStore.VersionInfo] = []
     @State private var expanded: String? // 展开预览的版本 ts
     @State private var versionNotes: [String: Note] = [:]
+    @State private var restoreFailed = false
     @State private var restoreTarget: NotesStore.VersionInfo?
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
+            if restoreFailed {
+                Text(_LL("恢复失败，请检查文件是否存在、目录是否可写。", "Restore failed. Check the file and folder permissions."))
+                    .foregroundStyle(.red).padding(8)
+            }
             if versions.isEmpty {
                 Spacer()
                 VStack(spacing: 8) {
@@ -44,12 +49,10 @@ struct VersionsView: View {
             _LL("恢复该版本？", "Restore this version?"),
             isPresented: .init(get: { restoreTarget != nil }, set: { if !$0 { restoreTarget = nil } }),
             presenting: restoreTarget
-        ) { _ in
+        ) { target in
             Button(_LL("恢复", "Restore"), role: .destructive) {
-                if let t = restoreTarget {
-                    store.restoreVersion(noteID, t.ts)
-                    dismiss()
-                }
+                if store.restoreVersion(noteID, target.ts) { dismiss() }
+                else { restoreFailed = true; reload() }
             }
             Button(_LL("取消", "Cancel"), role: .cancel) {}
         } message: { _ in
@@ -89,7 +92,7 @@ struct VersionsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(timeText(v.updated))
                             .font(.callout.weight(.medium))
-                        Text(v.updated)
+                        Text(relativeTime(v.updated))
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                     }
@@ -126,9 +129,18 @@ struct VersionsView: View {
         .padding(.vertical, 2)
     }
 
-    private func timeText(_ iso: String) -> String {
-        guard let d = ISO8601DateFormatter().date(from: iso) else { return iso }
-        return d.formatted(date: .abbreviated, time: .shortened)
+    private func timestamp(_ raw: String) -> Date? {
+        if let ms = Int64(raw) { return Date(timeIntervalSince1970: Double(ms) / 1000) }
+        return ISO8601DateFormatter().date(from: raw)
+    }
+
+    private func relativeTime(_ raw: String) -> String {
+        guard let d = timestamp(raw) else { return "" }
+        return RelativeDateTimeFormatter().localizedString(for: d, relativeTo: Date())
+    }
+
+    private func timeText(_ raw: String) -> String {
+        timestamp(raw)?.formatted(date: .abbreviated, time: .standard) ?? raw
     }
 
     private func fmtSize(_ size: Int) -> String {

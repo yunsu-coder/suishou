@@ -21,9 +21,12 @@ enum AssetThumbnail {
         let k = key(url, maxPixel)
         if let hit = cache.object(forKey: k) { return hit }
 
+        // 9999×9999 等“图片居中一个小点”的异常画布，先生成只含真实内容的派生文件。
+        // 普通图片会直接返回原 URL，不增加 IO。
+        let displayURL = await ImageContentCropper.preparedURL(for: url)
         let scale = await MainActor.run { NSScreen.main?.backingScaleFactor ?? 2 }
         let request = QLThumbnailGenerator.Request(
-            fileAt: url,
+            fileAt: displayURL,
             size: CGSize(width: maxPixel / scale, height: maxPixel / scale),   // 点为单位，×scale = 像素
             scale: scale,
             representationTypes: .all
@@ -40,7 +43,7 @@ enum AssetThumbnail {
         }
         // 兜底：QuickLook 偶尔对个别文件返回空（损坏缩略图缓存 / 冷启动）→ 直读原图，
         // 画面上至少不会空白（大图由视图侧缩放）。
-        if let direct = NSImage(contentsOf: url) {
+        if let direct = NSImage(contentsOf: displayURL) {
             cache.setObject(direct, forKey: k)
             return direct
         }

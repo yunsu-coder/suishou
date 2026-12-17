@@ -7,6 +7,11 @@ import SwiftUI
 /// 搜索 → 候选勾选 → 入库。
 /// 结果不自动落地：用户勾选哪些、哪些才下载。
 struct CollectorView: View {
+    var revealAssets: ((Set<String>) -> Void)? = nil
+    @State private var savedAssetPaths: [String] = []
+    @State private var presentingBoard = false
+    @State private var boardPublished = false
+
     @Environment(NotesStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
@@ -40,6 +45,9 @@ struct CollectorView: View {
     @State private var downloadTotal = 0
     /// 本次没下下来的原因（逐条列出来，不让「选了 4 个只下来 2 个」变成糊涂账）
     @State private var importFailures: [String] = []
+    @State private var linkIssue: String?
+    @State private var importNotes: [String] = []
+    @State private var usingLinks = false
     @State private var showFailureAlert = false
     /// 小说抓章节的进度（章节数比条目数更有信息量）
     @State private var crawlBook = ""
@@ -71,8 +79,10 @@ struct CollectorView: View {
 
     /// 供测试 / 预览直接进到某一步（默认从「一句话输入」开始）
     init(initialStage: Stage = .input, request: CollectRequest = CollectRequest(),
-         clarifyQuestions: [CollectClarifyQuestion] = []) {
+         clarifyQuestions: [CollectClarifyQuestion] = [], initialLinks: String = "", revealAssets: ((Set<String>) -> Void)? = nil) {
+        self.revealAssets = revealAssets
         _stage = State(initialValue: initialStage)
+        _linkText = State(initialValue: initialLinks)
         _request = State(initialValue: request)
         _clarifyQuestions = State(initialValue: clarifyQuestions)
     }
@@ -120,7 +130,7 @@ struct CollectorView: View {
                 pageURL: c.pageURL ?? c.videoURL,
                 resolvePlayableFromPage: c.kind == "video",
                 extra: AnyView(
-                    Button(c.selected ? _L("取消选中", "Deselect") : _L("选中这个", "Select")) {
+                    Button(candidates.first(where: { $0.id == c.id })?.selected == true ? _L("取消选中", "Deselect") : _L("选中这个", "Select")) {
                         if let i = candidates.firstIndex(where: { $0.id == c.id }) {
                             candidates[i].selected.toggle()
                         }
@@ -130,6 +140,12 @@ struct CollectorView: View {
         }
         .task(id: store.notesDir.path) {
             history = CollectHistoryStore.load(workspace: store.notesDir)
+        }
+        .sheet(isPresented: $presentingBoard, onDismiss: {
+            if boardPublished { dismiss() }
+        }) {
+            InspirationBoardView(initialPaths: savedAssetPaths, onPublish: { boardPublished = true })
+                .environment(store)
         }
         .sheet(isPresented: $showAccounts) {
             CollectorAccountsSheet()
@@ -187,15 +203,13 @@ struct CollectorView: View {
     // MARK: - 第一步：一句话需求
 
     private var inputStage: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let links = CollectorLinkImport.parseLinks(inputText)
+        let onlyLinks = !links.urls.isEmpty && links.invalid.isEmpty
+        return VStack(alignment: .leading, spacing: 14) {
             Text(_L("用一句话说清你想要什么素材，AI 会解析成需求卡片；缺什么、补什么，确认后才开始采集。",
                     "Describe what you need in one sentence. The AI turns it into a requirement card — fill the gaps, confirm, then collection starts."))
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
-            Text(_L("AI 没听明白时会**接着追问到明确为止**（可随时跳过，\(CollectorClarify.maxRounds) 轮只是兜底）：问清了才会去搜。",
-                    "The AI **keeps asking until it is sure** (skippable anytime; \(CollectorClarify.maxRounds) rounds is only a backstop)."))
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
             TextEditor(text: $inputText)
                 .font(.system(size: 13))
                 .frame(height: 110)
@@ -208,14 +222,17 @@ struct CollectorView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
             HStack {
-                if !LLM.configured {
+                if onlyLinks {
+                    Label(_L("识别到 \(links.urls.count) 条链接", "\(links.urls.count) links detected"), systemImage: "link")
+                        .font(.caption).foregroundStyle(appAppearance.accent)
+                } else if !LLM.configured {
                     Text(_L("未配置 API Key，将直接进入手动填写", "No API key — fill the card manually"))
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
                 }
                 Spacer()
                 Button(_L("贴链接导入", "Import from links")) {
-                    stage = .links
+                    showLinks(includeInput: onlyLinks)
                 }
                 .help(_L("把你自己看到的帖子 / 图片 / 视频链接丢进来，直接抓成素材（用你本机的登录会话读取）",
                          "Paste links you can already see; fetched with your local signed-in session"))
@@ -223,12 +240,13 @@ struct CollectorView: View {
                     stage = .review
                 }
                 Button {
-                    Task { await runParse() }
+                    if onlyLinks { showLinks(includeInput: true) }
+                    else { Task { await runParse() } }
                 } label: {
                     if parsing {
                         ProgressView().controlSize(.small)
                     } else {
-                        Text(_L("解析需求（可能追问）", "Parse (may ask follow-ups)"))
+                        Text(onlyLinks ? _L("检查链接", "Review links") : LLM.configured ? _L("解析需求", "Parse Request") : _L("生成需求卡", "Prepare Request"))
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -367,8 +385,21 @@ struct CollectorView: View {
     // MARK: - AI 追问（需求没说清就接着问）
 
     /// 贴链接导入：一行一条地址，抓成候选再勾选入库
+    private func showLinks(includeInput: Bool) {
+        if includeInput {
+            // Preserve the existing draft and avoid adding the same lines on Back.
+            let existing = Set(CollectorLinkImport.parseLinks(linkText).urls)
+            let additions = CollectorLinkImport.parseLinks(inputText).urls.filter { !existing.contains($0) }
+            if !additions.isEmpty {
+                linkText += (linkText.isEmpty ? "" : "\n") + additions.map(\.absoluteString).joined(separator: "\n")
+            }
+        }
+        stage = .links
+    }
+
     private var linksStage: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let parsed = CollectorLinkImport.parseLinks(linkText)
+        return VStack(alignment: .leading, spacing: 12) {
             Text(_L("把你看到的链接贴进来（一行一条）", "Paste links, one per line"))
                 .font(.system(size: 13, weight: .semibold))
             Text(_L("支持：社交平台帖子（X / 微博等，走你本机的登录会话）、图片或视频直链、文章网页。"
@@ -377,7 +408,25 @@ struct CollectorView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button {
+                    let pasted = NSPasteboard.general.string(forType: .string) ?? ""
+                    guard !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        linkIssue = _L("剪贴板里没有文字", "No text on clipboard")
+                        return
+                    }
+                    linkText += (linkText.isEmpty ? "" : "\n") + pasted
+                } label: {
+                    Label(_L("追加粘贴", "Append paste"), systemImage: "doc.on.clipboard")
+                }
+                Spacer()
+                Button(_L("清空", "Clear")) { linkText = "" }.disabled(linkText.isEmpty)
+            }
+            .controlSize(.small)
+            .disabled(fetchingLinks)
             TextEditor(text: $linkText)
+                .disabled(fetchingLinks)
+                .onChange(of: linkText) { _, _ in linkIssue = nil }
                 .font(.system(size: 12, design: .monospaced))
                 .frame(height: 200)
                 .padding(6)
@@ -385,10 +434,13 @@ struct CollectorView: View {
                     .fill(Color(nsColor: appAppearance.surface ?? appAppearance.editorBackground)))
                 .overlay(RoundedRectangle(cornerRadius: 8)
                     .stroke(Color(nsColor: appAppearance.editorForeground.withAlphaComponent(0.15))))
-            Text(_L("例：https://x.com/用户名/status/1234567890（视频会尝试解析直链后下载；解析不到就只存缩略图 / 收藏条目）",
-                    "e.g. a status URL; videos are resolved to a direct URL when possible"))
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
+            Text(_L("\(parsed.urls.count) 条有效链接 · \(parsed.invalid.count) 行无效",
+                    "\(parsed.urls.count) valid links · \(parsed.invalid.count) invalid lines"))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(parsed.invalid.isEmpty ? Color.secondary : Color.orange)
+            if let linkIssue {
+                Text(linkIssue).font(.caption).foregroundStyle(.orange)
+            }
             HStack {
                 Button(_L("返回", "Back")) { stage = .input }
                     .disabled(fetchingLinks)
@@ -403,7 +455,7 @@ struct CollectorView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(fetchingLinks || linkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(fetchingLinks || parsed.urls.isEmpty)
             }
             Spacer(minLength: 0)
         }
@@ -412,23 +464,25 @@ struct CollectorView: View {
     }
 
     private func fetchLinks() async {
+        guard !fetchingLinks else { return }
         fetchingLinks = true
+        linkIssue = nil
         defer { fetchingLinks = false }
         let (items, failures) = await CollectorLinkImport.candidates(from: linkText)
+        guard !Task.isCancelled else { return }
         guard !items.isEmpty else {
-            importFailures = failures.isEmpty
-                ? [_L("没解析出可抓的内容：确认链接能在浏览器里打开，或先在「站点账号」里登录该站点",
-                      "Nothing fetchable: check the links open in your browser, or sign in via Site accounts")]
-                : failures
-            showFailureAlert = true
+            linkIssue = failures.first ?? _L("没有找到可采集的素材，请检查链接。", "No assets found. Check the links.")
             return
         }
-        var list = items
-        for i in list.indices { list[i].selected = true }   // 贴进来的默认全选，直接点「采集选中」即可
-        candidates = list
-        if let first = list.first { request.kind = first.kind }
-        importFailures = failures
-        if !failures.isEmpty { showFailureAlert = true }
+        candidates = items.map { item in
+            var selected = item
+            selected.selected = true
+            return selected
+        }
+        usingLinks = true
+        if let first = items.first { request.kind = first.kind }
+        linkIssue = failures.isEmpty ? nil : _L("\(failures.count) 条未解析，返回可查看并修改链接。",
+                                                   "\(failures.count) links were skipped. Go back to edit them.")
         stage = .candidates
     }
 
@@ -1041,6 +1095,7 @@ struct CollectorView: View {
     }
 
     private func runSearch() async {
+        usingLinks = false
         guard request.isReady else { return }
         recordHistory()      // 开始采集 = 用了一次这条提示词，记进历史
         searching = true
@@ -1132,11 +1187,12 @@ struct CollectorView: View {
                 Button(_L("全选", "All")) { setAll(true) }
                 Button(_L("清空", "None")) { setAll(false) }
                 Button {
-                    Task { await runSearch() }
+                    Task { if usingLinks { await fetchLinks() } else { await runSearch() } }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .help(_L("重新搜索", "Search again"))
+                .help(usingLinks ? _L("重新解析链接", "Refresh Links") : _L("重新搜索", "Search again"))
+                .disabled(importing || fetchingLinks || searching)
             }
             .font(.system(size: 11))
             .padding(.horizontal, 16).padding(.vertical, 10)
@@ -1164,12 +1220,43 @@ struct CollectorView: View {
             Divider()
             VStack(alignment: .leading, spacing: 10) {
                 if importing { downloadBar }
+                if !importing, !importNotes.isEmpty {
+                    Label(importNotes.count == 1 ? importNotes[0]
+                          : _L("\(importNotes.count) 项已保存，含画质或正文说明",
+                               "\(importNotes.count) saved items have quality or content notes"),
+                          systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .help(importNotes.joined(separator: "\n"))
+                }
                 HStack {
-                    Button(_L("返回修改需求", "Back")) { stage = .review }
-                        .disabled(importing)
+                    Button(usingLinks ? _L("返回修改链接", "Edit Links") : _L("返回修改需求", "Edit Request")) {
+                        stage = usingLinks ? .links : .review
+                    }
+                    .disabled(importing || fetchingLinks)
+                    if usingLinks, let linkIssue {
+                        Text(linkIssue).font(.caption).foregroundStyle(.orange).lineLimit(1)
+                    }
                     Spacer()
                     if !importingCountText.isEmpty {
                         Text(importingCountText).font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                    if !importing, !savedAssetPaths.isEmpty,
+                       PluginManager.shared.allViews().contains(where: { $0.type == .inspiration }) {
+                        Button { presentingBoard = true } label: {
+                            Label(_L("灵感板", "Board"), systemImage: "rectangle.3.group.fill")
+                        }.controlSize(.small)
+                        .help(_L("把本次采集的文件带到灵感板", "Open this batch in a board"))
+                    }
+                    if !importing, !savedAssetPaths.isEmpty, let revealAssets {
+                        Button {
+                            revealAssets(Set(savedAssetPaths))
+                            dismiss()
+                        } label: {
+                            Label(_L("查看本批 · \(savedAssetPaths.count)", "View batch · \(savedAssetPaths.count)"), systemImage: "square.grid.2x2.fill")
+                        }
+                        .controlSize(.small)
                     }
                     if !importing, let first = savedNotes.first {
                         Button(_L("打开刚采集的笔记", "Open collected note")) {
@@ -1390,14 +1477,23 @@ struct CollectorView: View {
     }
 
     private func importSelected() async {
+        guard !importing else { return }
         importing = true
         importedCount = 0
+        savedAssetPaths = []
+        savedNotes = []
+        importNotes = []
         statusText = nil
         importFailures = []
         var skipped = 0
         var failures: [String] = []
         let queue = candidates.filter(\.selected)
-        downloadTotal = min(queue.count, max(1, request.maxImport))
+        let importLimit = usingLinks ? queue.count : max(1, request.maxImport)
+        downloadTotal = queue.count
+        let batchID = UUID()
+        var sourcesByPath: [String: AssetLibrary.Source] = [:]
+        let library = store.assetLibrary
+        var seenImageSources = Set<String>()
         downloadIndex = 0
         downloadSample = nil
         downloadPhase = ""
@@ -1414,13 +1510,12 @@ struct CollectorView: View {
             downloadSample = nil
             // 跳过重复：同一条链接本次已入库过就不再下
             let key = (c.fullURL ?? c.pageURL)?.absoluteString ?? c.id
-            var seenImageSources = Set<String>()   // 本批已下过的图（按原图 URL 去重）
             if request.skipDuplicates, importedURLs.contains(key) {
                 downloadPhase = _L("跳过重复", "Skipping duplicate")
                 skipped += 1
                 continue
             }
-            if importedCount >= max(1, request.maxImport) {
+            if importedCount >= importLimit {
                 failures.append(_L("还有 \(queue.count - downloadIndex + 1) 个没下：本次入库上限是 \(request.maxImport) 个（可在需求卡里调大）",
                                    "\(queue.count - downloadIndex + 1) left: import limit is \(request.maxImport)"))
                 break
@@ -1435,7 +1530,10 @@ struct CollectorView: View {
                     importedCount += 1
                     importedURLs.insert(key)
                 }
-                if let note = outcome.note { failures.append("\(name)：\(note)") }
+                if let note = outcome.note {
+                    if outcome.ok { importNotes.append("\(name)：\(note)") }
+                    else { failures.append("\(name)：\(note)") }
+                }
             } else if c.kind == "image" {
                 downloadPhase = _L("正在下载图片", "Downloading image")
                 // 多档来源按画质择优：原图 → Bing 大缓存 → 兜底
@@ -1450,18 +1548,20 @@ struct CollectorView: View {
                 }
                 // 同一张图在一批里出现多次（同图不同尺寸）→ 只下一次
                 let identity = CollectImageQuality.identity(for: sources[0])
-                if !seenImageSources.insert(identity).inserted {
-                    failures.append(_L("\(name)：与前面某张是同一张图（已按原图去重）",
-                                       "\(name): duplicate of an earlier image (deduped at original size)"))
+                if request.skipDuplicates, seenImageSources.contains(identity) {
+                    skipped += 1
                     continue
                 }
                 let outcome = await store.downloadCollectedImageBest(sources: sources,
                                                                      preferredName: name,
                                                                      referer: c.pageURL,
-                                                                     minLongSide: (CollectMinSize(rawValue: request.minSize) ?? .any).minPixelLongSide)
-                if let note = outcome.note { failures.append(note) }
+                                                                     minLongSide: usingLinks ? nil : (CollectMinSize(rawValue: request.minSize) ?? .any).minPixelLongSide)
                 switch outcome.result {
-                case .saved:
+                case .saved(let rel):
+                    savedAssetPaths.append(rel)
+                    sourcesByPath[rel] = .init(c, batchID: batchID)
+                    if let note = outcome.note { importNotes.append(note) }
+                    seenImageSources.insert(identity)
                     importedCount += 1
                     importedURLs.insert(key)
                 case .failed(let why):
@@ -1490,6 +1590,8 @@ struct CollectorView: View {
                                                               referer: page, onProgress: sink) {
                     case .saved(let rel):
                         localRel = rel
+                        savedAssetPaths.append(rel)
+                        sourcesByPath[rel] = .init(c, batchID: batchID)
                     case .failed(let why):
                         videoNote = withLoginHint(why, for: r.url)   // 文件没下来，但收藏条目照存（含链接/封面）
                     }
@@ -1504,6 +1606,8 @@ struct CollectorView: View {
                                                                             preferredName: name + "-封面",
                                                                             referer: nil) {
                     coverRel = rel
+                    savedAssetPaths.append(rel)
+                    sourcesByPath[rel] = .init(c, batchID: batchID)
                 }
                 if store.appendVideoFavorite(title: c.title, pageURL: page, duration: c.duration,
                                              coverRel: coverRel, localRel: localRel) {
@@ -1518,6 +1622,13 @@ struct CollectorView: View {
                 }
             } else {
                 failures.append(_L("\(name)：这条没有可下载的地址", "\(name): no downloadable URL"))
+            }
+        }
+        if !sourcesByPath.isEmpty, library === store.assetLibrary {
+            if !library.update(Array(sourcesByPath.keys), change: { key, entry in
+                entry = .init(source: sourcesByPath[key])
+            }) {
+                importNotes.append(_L("素材已保存，来源信息未写入。", "Files saved, but source metadata could not be written."))
             }
         }
         importing = false

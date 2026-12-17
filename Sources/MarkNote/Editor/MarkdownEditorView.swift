@@ -2,6 +2,23 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
+/// 只在本次窗口会话中记忆位置，不保留笔记正文。
+final class EditorPositions {
+    struct Position {
+        let selection: NSRange
+        let origin: NSPoint
+    }
+    private var recent: [(URL, Position)] = []
+
+    func remember(_ url: URL, selection: NSRange, origin: NSPoint) {
+        recent.removeAll { $0.0 == url }
+        recent.append((url, Position(selection: selection, origin: origin)))
+        if recent.count > 100 { recent.removeFirst() }
+    }
+
+    func position(for url: URL) -> Position? { recent.last { $0.0 == url }?.1 }
+}
+
 /// Markdown 源码编辑器 —— 纯 AppKit NSTextView 封装：
 /// 行号标尺、等宽字体、原生撤销、智能替换关闭。
 /// 性能优先：不经过 SwiftUI TextEditor，直接控制文本系统。
@@ -23,17 +40,21 @@ struct MarkdownEditorView: NSViewRepresentable {
     /// Finder 文件 URL 拖入/粘贴回调：url -> 相对路径（直接复制入库，不读内存）
     var onFileURL: ((URL) -> String?)?
     /// AI 快捷操作（右键菜单）：action + 选中文本
+    var onExcerpt: ((NSRange, String) -> Void)?
     var onAIMenu: ((AIQuickAction, String) -> Void)?
     /// 当前文件扩展名（决定着色器：md→Markdown；c/cpp/…→CodeHighlighter）
     var fileExtension: String = ""
     /// 文档版本号（store.documentRevision）：区分"主动换文档"与"用户输入领先"
     var revision: Int
+    /// 当前文档稳定标识（工作台相对路径）：同一文档的外部刷新不能把光标打回文首。
+    var documentID: String = ""
     /// 当前文件真实路径（clangd 需要）
     var fileURL: URL? = nil
     /// 工作台根（clangd rootUri）
     var workspaceRoot: URL? = nil
     /// 系统拼写检查（仅散文；代码文件始终关闭）
     var spellCheck: Bool = false
+    var positions: EditorPositions? = nil
     @Binding var textViewRef: NSTextView?
 
     func makeCoordinator() -> Coordinator {
@@ -61,6 +82,11 @@ struct MarkdownEditorView: NSViewRepresentable {
         tv.fileURLHandler = { [weak coordinator] url in
             coordinator?.parent.onFileURL?(url)
         }
+        if onExcerpt != nil {
+            tv.excerptHandler = { [weak coordinator] range, body in
+                coordinator?.parent.onExcerpt?(range, body)
+            }
+        }
         tv.aiMenuHandler = { [weak coordinator] action, text in
             coordinator?.parent.onAIMenu?(action, text)
         }
@@ -87,26 +113,49 @@ struct MarkdownEditorView: NSViewRepresentable {
         context.coordinator.lastFontFamily = fontFamily
 
         // 首次创建：直接装入期望文档（此后由 updateNSView 的 revision 仲裁接管）
-        if !text.isEmpty {
-            context.coordinator.suppress = true
-            tv.string = text
-            context.coordinator.suppress = false
-        }
-        context.coordinator.lastRevision = revision
+        let saved = fileURL.flatMap { positions?.position(for: $0) }
+        coordinator.suppress = true
+        if !text.isEmpty { tv.string = text }
+        // AppKit 赋值后可能把光标置于文末，新文件明确从首行开始。
+        tv.setSelectedRange(Self.restoredSelection(
+            previous: saved?.selection ?? NSRange(location: 0, length: 0),
+            textLength: tv.string.utf16.count, documentChanged: false))
+        coordinator.suppress = false
+        coordinator.lastRevision = revision
+        coordinator.lastDocumentID = documentID
 
-        DispatchQueue.main.async {
+        let initialSelection = tv.selectedRange()
+        DispatchQueue.main.async { [weak coordinator] in
+            guard let coordinator, coordinator.textView === tv else { return }
             self.textViewRef = tv
+            coordinator.reportLine(tv)
             // 仅创建时聚焦一次（此后 updateNSView 不再抢焦点，避免干扰光标）
             if let window = tv.window {
                 window.makeFirstResponder(tv)
+            }
+            if let saved, tv.selectedRange() == initialSelection, !tv.hasMarkedText() {
+                let clip = scrollView.contentView
+                let bounds = NSRect(origin: saved.origin, size: clip.bounds.size)
+                clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+                scrollView.reflectScrolledClipView(clip)
             }
         }
         return scrollView
     }
 
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+        guard let tv = coordinator.textView else { return }
+        if let url = coordinator.parent.fileURL {
+            coordinator.parent.positions?.remember(url, selection: tv.selectedRange(),
+                                                   origin: scroll.contentView.bounds.origin)
+        }
+        tv.delegate = nil
+        coordinator.textView = nil
+    }
+
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let tv = scrollView.documentView as? NSTextView, !tv.hasMarkedText() else { return }
         context.coordinator.parent = self
-        guard let tv = scrollView.documentView as? NSTextView else { return }
         // 行号厚度只在文本长度变化时重算（避免每帧全文档 lineCount 扫描）
         let len = tv.string.utf16.count
         if len != context.coordinator.lastTextLen {
@@ -117,20 +166,26 @@ struct MarkdownEditorView: NSViewRepresentable {
         // revision 变化 = 程序性换文档（打开/恢复/导入）→ store 写入视图（唯一允许反写的时机）
         // revision 相同 + 内容不一致 = 用户输入领先（输入法末段字未回填 store）→ 以视图为准回填，
         //   绝不覆盖视图 —— 不丢字、不跳光标。
-        let docSwitched = context.coordinator.lastRevision != revision
-        if context.coordinator.lastRevision != revision {
+        let docSwitched = context.coordinator.lastDocumentID != documentID
+        let revisionChanged = context.coordinator.lastRevision != revision
+        if revisionChanged {
+            if docSwitched { tv.undoManager?.removeAllActions() }
+            let previousSelection = tv.selectedRange()
+            if tv.string != text {
+                context.coordinator.suppress = true
+                tv.string = text
+                tv.undoManager?.removeAllActions()
+                context.coordinator.suppress = false
+                tv.setSelectedRange(Self.restoredSelection(previous: previousSelection,
+                                                           textLength: (text as NSString).length,
+                                                           documentChanged: docSwitched))
+            } else if docSwitched {
+                tv.setSelectedRange(NSRange(location: 0, length: 0))
+            }
             context.coordinator.lastRevision = revision
-            context.coordinator.clearFind(tv)
-            // 输入法正在组合（marked text）时绝不能替换文本：会把组合串取消后重新提交 → 重复文字
-            guard !tv.hasMarkedText() else { return }
-            context.coordinator.suppress = true
-            tv.string = text
-            tv.undoManager?.removeAllActions()
-            context.coordinator.suppress = false
+            context.coordinator.lastDocumentID = documentID
             context.coordinator.ruler?.refreshThickness()
             context.coordinator.scheduleHighlight(tv)
-            // 朴素默认：打开/换文档后光标位于文档顶部
-            tv.setSelectedRange(NSRange(location: 0, length: 0))
             context.coordinator.refreshDiagnostics()
         } else if tv.string != text {
             // 视图领先 → 回填 store（防丢字、防跳顶）
@@ -165,6 +220,8 @@ struct MarkdownEditorView: NSViewRepresentable {
     static func configure(_ tv: NSTextView, fontSize: CGFloat, family: String, glass: Double, tabSpaces: Int = 2) {
         tv.isRichText = false
         tv.allowsUndo = true
+        tv.usesFindBar = true
+        tv.isIncrementalSearchingEnabled = true
         tv.usesFontPanel = false
         tv.font = resolveFont(family: family, size: fontSize)
         // 注意：不要把 textColor 写在这里 —— NSTextView.textColor 会把颜色刷到「整段文本」，
@@ -201,7 +258,15 @@ struct MarkdownEditorView: NSViewRepresentable {
         tv.autoresizingMask = [.width]
         tv.textContainer?.widthTracksTextView = true
         tv.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
-        tv.textContainerInset = NSSize(width: 8, height: 14)
+        tv.textContainerInset = NSSize(width: 16, height: 22)
+    }
+
+    /// 程序性刷新文本后的光标策略：换文件才回文首；同一文件刷新只把旧选区钳进新长度。
+    static func restoredSelection(previous: NSRange, textLength: Int, documentChanged: Bool) -> NSRange {
+        if documentChanged { return NSRange(location: 0, length: 0) }
+        let loc = min(max(0, previous.location), max(0, textLength))
+        let maxLength = max(0, textLength - loc)
+        return NSRange(location: loc, length: min(max(0, previous.length), maxLength))
     }
 
     /// 缩进单位（空格数）：C 系/代码 4；文档/标记 2（VSCode 惯例）
@@ -262,6 +327,7 @@ struct MarkdownEditorView: NSViewRepresentable {
         var lastGlass = -1.0
         var suppress = false
         var lastRevision = -1
+        var lastDocumentID: String?
         var lastTextLen = -1
         /// 当前行高亮范围（用于移除旧高亮）
         var highlightRange: NSRange?
@@ -307,9 +373,13 @@ struct MarkdownEditorView: NSViewRepresentable {
             guard let tv = textView as? MarkdownTextView else { return }
             guard let url = parent.fileURL, ClangdClient.handles((url.path as NSString).pathExtension) else {
                 tv.setDiagnostics([])
+                ruler?.diagnosticLines = [:]
                 return
             }
-            tv.setDiagnostics(ClangdClient.shared.diagnostics(forPath: url.path).map { ($0.range, $0.severity) })
+            let diagnostics = ClangdClient.shared.diagnostics(forPath: url.path)
+            tv.setDiagnostics(diagnostics.map { ($0.range, $0.severity) })
+            ruler?.diagnosticLines = Dictionary(diagnostics.map { ($0.line, $0.severity) },
+                                                uniquingKeysWith: { old, new in min(old, new) })
         }
 
         func applyFontIfNeeded(_ tv: NSTextView, fontSize: CGFloat, family: String) {
@@ -333,134 +403,6 @@ struct MarkdownEditorView: NSViewRepresentable {
             }
             // 行号标尺仅绘制数字与高亮条（不填充背景），随滚动区背景一起透明
         }
-        // MARK: - VS Code 式查找/替换（⌘F / ⇧⌘F）
-
-        private(set) var findMatches: [NSRange] = []
-        private(set) var findCurrent = 0
-        private var findActive = false
-        private let findMatchColor = NSColor.systemYellow.withAlphaComponent(0.28)
-        private let findCurrentColor = NSColor.systemOrange.withAlphaComponent(0.52)
-
-        /// 执行查找/替换；action: find / next / prev / replace / replaceAll / clear
-        func runFind(_ tv: NSTextView, query: String, replace: String?, action: String) -> (total: Int, current: Int) {
-            let text = tv.string as NSString
-            guard !query.isEmpty, text.length > 0 else {
-                clearFind(tv)
-                return (0, 0)
-            }
-            if action == "clear" || action == "replaceAll" && replace == nil {
-                if action == "clear" { clearFind(tv); return (0, 0) }
-            }
-            if action == "replace" || action == "replaceAll" {
-                performReplace(tv, query: query, replace: replace ?? "", all: action == "replaceAll")
-                // 替换后重建匹配
-            }
-            let matches = findAll(tv, query: query)
-            findMatches = matches
-            findActive = true
-
-            let currentIndex: Int
-            switch action {
-            case "next": currentIndex = nextIndex(tv)
-            case "prev": currentIndex = prevIndex()
-            default: currentIndex = findMatches.isEmpty ? 0 : 0
-            }
-
-            applyFindHighlights(tv, currentIndex: currentIndex)
-            if !findMatches.isEmpty, findMatches.indices.contains(currentIndex) {
-                let r = findMatches[currentIndex]
-                tv.scrollRangeToVisible(r)
-            }
-            return (findMatches.count, findMatches.indices.contains(currentIndex) ? currentIndex : 0)
-        }
-
-        private func findAll(_ tv: NSTextView, query: String) -> [NSRange] {
-            let text = tv.string as NSString
-            let nsQuery = query as NSString
-            var out: [NSRange] = []
-            var start = 0
-            while start < text.length {
-                let r = text.range(of: nsQuery as String, options: [.caseInsensitive, .diacriticInsensitive],
-                                   range: NSRange(location: start, length: text.length - start))
-                if r.location == NSNotFound { break }
-                out.append(r)
-                guard r.length > 0 else { break }
-                start = r.location + r.length
-            }
-            return out
-        }
-
-        private func applyFindHighlights(_ tv: NSTextView, currentIndex: Int) {
-            guard let ts = tv.textStorage else { return }
-            // 清理旧
-            for r in findMatches where r.location + r.length <= ts.length {
-                ts.removeAttribute(.backgroundColor, range: r)
-                ts.removeAttribute(.underlineStyle, range: r)
-            }
-            for (i, r) in findMatches.enumerated() where r.location + r.length <= ts.length {
-                ts.addAttribute(.backgroundColor, value: i == currentIndex ? findCurrentColor : findMatchColor, range: r)
-                ts.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: r)
-            }
-        }
-
-        private func nextIndex(_ tv: NSTextView) -> Int {
-            let sel = tv.selectedRange()
-            if let i = findMatches.firstIndex(where: { $0.location >= sel.location + sel.length && $0.location != NSNotFound }) {
-                findCurrent = i
-            } else { findCurrent = 0 }
-            return findCurrent
-        }
-
-        private func prevIndex() -> Int {
-            let sel = (textView?.selectedRange() ?? NSRange(location: 0, length: 0))
-            var chosen = findMatches.count - 1
-            for (i, r) in findMatches.enumerated() where r.location < sel.location {
-                chosen = i
-            }
-            findCurrent = chosen
-            return chosen
-        }
-
-        private func performReplace(_ tv: NSTextView, query: String, replace: String, all: Bool) {
-            let text = tv.string as NSString
-            if all {
-                var acc = text.substring(with: NSRange(location: 0, length: text.length))
-                let replaced = acc.replacingOccurrences(of: query, with: replace, options: [.caseInsensitive, .diacriticInsensitive])
-                if replaced != acc {
-                    tv.string = replaced
-                    onChangeProgrammatic(tv)
-                }
-            } else {
-                let sel = tv.selectedRange()
-                var r = sel
-                if sel.length == 0 {
-                    let found = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive], range: NSRange(location: 0, length: text.length))
-                    if found.location == NSNotFound { return }
-                    r = found
-                }
-                guard r.length > 0 else { return }
-                tv.insertText(replace, replacementRange: r)
-                onChangeProgrammatic(tv)
-            }
-        }
-
-        func clearFind(_ tv: NSTextView) {
-            guard let ts = tv.textStorage else { return }
-            for r in findMatches where r.location + r.length <= ts.length {
-                ts.removeAttribute(.backgroundColor, range: r)
-                ts.removeAttribute(.underlineStyle, range: r)
-            }
-            findMatches = []
-            findActive = false
-        }
-
-        /// 替换后同步 store（自动保存链）— 绕过 suppress
-        private func onChangeProgrammatic(_ tv: NSTextView) {
-            if !suppress { parent.onChange(tv.string) }
-            reportLine(tv)
-            scheduleHighlight(tv)
-        }
-
         /// 语法着色调度（后台解析 + 主线程应用）
         private var highlightWork: DispatchWorkItem?
         /// 着色版本号：过期结果（text 已变）直接丢弃，避免旧范围着色新文本
@@ -560,7 +502,9 @@ struct MarkdownEditorView: NSViewRepresentable {
             guard FeatureModules.isEnabled(FeatureModules.editorBracketMatch) else { return }
             guard let ts = tv.textStorage else { return }
             if let old = bracketRanges {
-                ts.removeAttribute(.backgroundColor, range: old.0)
+                if NSMaxRange(old.0) <= ts.length {
+                    ts.removeAttribute(.backgroundColor, range: old.0)
+                }
                 if old.1.location + old.1.length <= ts.length {
                     ts.removeAttribute(.backgroundColor, range: old.1)
                 }
@@ -764,8 +708,13 @@ struct MarkdownEditorView: NSViewRepresentable {
             let loc = min(sel.location, text.length)
             let lineRange = text.lineRange(for: NSRange(location: min(loc, text.length), length: 0))
             var length = lineRange.length
-            if text.character(at: lineRange.location + lineRange.length - 1) == 0x0A, length > 0 { length -= 1 }
-            let range = NSRange(location: lineRange.location, length: max(1, length))
+            // 文件以换行符结尾时，末行位于 storage.length，没有可着色的字符。
+            guard length > 0, NSMaxRange(lineRange) <= ts.length else {
+                updateBracketMatch(tv)
+                return
+            }
+            if text.character(at: NSMaxRange(lineRange) - 1) == 0x0A, length > 1 { length -= 1 }
+            let range = NSRange(location: lineRange.location, length: length)
             ts.addAttribute(.backgroundColor, value: currentLineColor, range: range)
             highlightRange = range
             updateBracketMatch(tv)
@@ -776,19 +725,16 @@ struct MarkdownEditorView: NSViewRepresentable {
         }
 
         func textDidChange(_ notification: Notification) {
-            guard let tv = textView else { return }
+            guard let tv = textView, !suppress, !tv.hasMarkedText() else { return }
             ruler?.refreshThickness()
             // 通知主题氛围层「正在输入」→ 整个氛围动画暂停（避免打字时还在 60fps 重渲染）
             NotificationCenter.default.post(name: .marknoteEditorTyping, object: nil)
-            if !suppress {
-                parent.onChange(tv.string)
-            }
-            // 输入法组合中不做属性写入（当前行底色 / 括号配对都会打断组合 → 重复上屏）
-            guard !tv.hasMarkedText() else { return }
+            parent.onChange(tv.string)
             // 代码文件在输入：旧诊断下划线坐标已失效，先撤掉（clangd 稍后重发新坐标）
             if let mtv = tv as? MarkdownTextView, !MarkdownEditorView.isMarkdownExt(mtv.fileExtension),
                mtv.hasDiagnostics {
                 mtv.setDiagnostics([])
+                ruler?.diagnosticLines = [:]
             }
             reportLine(tv)
             scheduleHighlight(tv)
@@ -799,52 +745,50 @@ struct MarkdownEditorView: NSViewRepresentable {
         /// 只是"看起来像"委托方法，实际从未被调用（状态栏行列就一直是旧的）。
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let tv = notification.object as? NSTextView ?? textView else { return }
-            guard !tv.hasMarkedText() else { return }   // 组合中不动属性
+            guard !suppress, !tv.hasMarkedText() else { return }   // 组合或装载中不动属性
             guard tv.selectedRange().length == 0 else { return }
             reportLine(tv)
         }
 
         /// 当前光标所在行/列 → 标尺高亮 + 状态栏
-        private func reportLine(_ tv: NSTextView) {
+        fileprivate func reportLine(_ tv: NSTextView) {
             let text = tv.string as NSString
-            guard text.length > 0, let lm = tv.layoutManager else {
+            guard text.length > 0 else {
                 ruler?.currentLine = 1
                 parent.onLineChange(1, 1)
                 return
             }
             let sel = tv.selectedRange()
             let loc = min(sel.location, text.length)
-            let glyph = lm.glyphIndexForCharacter(at: min(loc, text.length - 1))
-            let fragment = lm.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
-            let lineNumber = lineNumber(of: loc, in: text)
+            let lineNumber = EditorMetrics.lineNumber(at: loc, in: text)
             let lineRange = text.lineRange(for: NSRange(location: min(loc, text.length), length: 0))
-            _ = fragment
             ruler?.currentLine = lineNumber
             // 列号按字符（grapheme）而非 UTF-16 单元：Emoji/组合字符不虚增（C-10）
             parent.onLineChange(lineNumber, EditorMetrics.column(of: loc, in: lineRange, text: text))
             updateCurrentLineHighlight(tv)
         }
 
-        /// 指定字符位置前的换行数 + 1（即全局行号，1-based）
-        private func lineNumber(of location: Int, in text: NSString) -> Int {
-            // 性能：逐字符扫到光标 = O(n)（大文档移动光标卡点）；改按行跳（O(行数)）
-            var count = 1
-            var i = 0
-            var end = 0
-            while i < min(location, text.length) {
-                text.getLineStart(nil, end: &end, contentsEnd: nil, for: NSRange(location: i, length: min(1, text.length - i)))
-                if end > i + 1 { count += 1 } // 行尾（含 \n）→ 下一行
-                i = max(end, i + 1)
-                if end <= i { break }
-            }
-            return count
-        }
     }
 }
 
 
 /// 编辑器度量换算 —— 纯函数，便于单元测试（见 MarkNoteTests RegressionTests）
 enum EditorMetrics {
+    /// 按系统文本行计数，CRLF 算一个换行。文末换行后的空行也是一行。
+    static func lineNumber(at location: Int, in text: NSString) -> Int {
+        let limit = min(max(0, location), text.length)
+        var line = 1, start = 0
+        while start < limit {
+            var end = 0, contentEnd = 0
+            text.getLineStart(nil, end: &end, contentsEnd: &contentEnd,
+                              for: NSRange(location: start, length: 0))
+            guard end > start, end <= limit, end > contentEnd else { break }
+            line += 1
+            start = end
+        }
+        return line
+    }
+
     /// 光标 UTF-16 偏移 → 行内字符列（0-based，grapheme 计数，兼容 Emoji/组合字符）
     static func column(of location: Int, in lineRange: NSRange, text: NSString) -> Int {
         guard location >= lineRange.location else { return 0 }

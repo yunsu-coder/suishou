@@ -1,28 +1,49 @@
 import SwiftUI
 
-/// 快速打开（⌘P，VSCode Quick Open）：按标题模糊过滤文件，↑↓ + Enter 打开，Esc 关闭。
-/// 排序沿用列表时间序（最近编辑在前，VSCode 式最近打开优先的近似）。
+/// 快速打开支持按标题、路径搜索及按收藏或最近打开筛选。
 struct QuickOpenView: View {
     @Environment(NotesStore.self) private var store
     @Binding var isPresented: Bool
+    private enum Scope: Hashable { case all, recent, favorites }
+
+    @AppStorage("mainViewKind") private var mainViewKind = "editor"
     @State private var query = ""
+    @State private var scope = Scope.all
     @State private var selection = 0
     @FocusState private var inputFocused: Bool
 
     private var items: [NoteIndexItem] {
-        let q = query.trimmingCharacters(in: .whitespaces)
-        if q.isEmpty { return store.index }
-        let lower = q.lowercased()
-        return store.index.filter { item in
-            item.title.lowercased().contains(lower) || item.category.lowercased().contains(lower)
+        let source: [NoteIndexItem]
+        switch scope {
+        case .favorites:
+            source = store.indexedNotes(inOrder: store.favoriteNoteIDs)
+        case .recent:
+            source = store.indexedNotes(inOrder: store.recentNoteIDs)
+        case .all:
+            let recent = store.indexedNotes(inOrder: store.recentNoteIDs)
+            let ids = Set(recent.map(\.id))
+            source = recent + store.index.filter { !ids.contains($0.id) }
         }
+        return Self.matches(source, query: query)
     }
 
-    private func categoryName(_ cat: String) -> String {
-        store.categories.first(where: { $0.id == cat })?.name ?? ""
+    static func matches(_ index: [NoteIndexItem], query: String) -> [NoteIndexItem] {
+        let words = query.lowercased().split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard let first = words.first else { return index }
+        var exact = [NoteIndexItem](), prefix = [NoteIndexItem](), other = [NoteIndexItem]()
+        for item in index {
+            let path = item.id.lowercased()
+            let title = item.title.lowercased()
+            guard words.allSatisfy({ path.contains($0) || title.contains($0) }) else { continue }
+            if title == first || path == first { exact.append(item) }
+            else if title.hasPrefix(first) { prefix.append(item) }
+            else { other.append(item) }
+        }
+        return exact + prefix + other
     }
 
     var body: some View {
+        let results = items
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 ThemeIcon(name: "magnifyingglass", fallback: "magnifyingglass", size: 16)
@@ -39,31 +60,45 @@ struct QuickOpenView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
 
-            if items.isEmpty {
-                Text(_L("没有匹配文件", "No matching files"))
+            Picker(_L("文件范围", "File Scope"), selection: $scope) {
+                Text(_L("全部", "All")).tag(Scope.all)
+                Text(_L("最近打开", "Recent")).tag(Scope.recent)
+                Text(_L("收藏", "Favorites")).tag(Scope.favorites)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
+
+            if results.isEmpty {
+                Text(emptyMessage)
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .frame(maxWidth: .infinity)
                     .padding(24)
             } else {
+                ScrollViewReader { proxy in
                 List(selection: Binding<Int>(get: { selection }, set: { selection = $0 })) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                    ForEach(Array(results.enumerated()), id: \.element.id) { index, item in
                         QuickOpenRow(
                             item: item,
-                            folder: categoryName(item.category),
+                            folder: item.category,
                             active: item.id == store.loadedNoteID,
                             isSelected: index == selection,
-                            open: {
-                                store.openNote(item.id)
-                                isPresented = false
-                            }
+                            favorite: store.isFavorite(item.id),
+                            open: { open(item.id) }
                         )
                         .tag(index)
+                        .id(index)
                     }
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 .frame(maxHeight: 340)
+                .onChange(of: selection) { _, row in proxy.scrollTo(row) }
+                .onChange(of: query) { _, _ in proxy.scrollTo(0, anchor: .top) }
+                .onChange(of: scope) { _, _ in proxy.scrollTo(0, anchor: .top) }
+                }
             }
         }
         .frame(width: 520)
@@ -71,17 +106,43 @@ struct QuickOpenView: View {
         .overlay(RoundedRectangle(cornerRadius: 10)
             .stroke(Color(nsColor: .separatorColor), lineWidth: 1))
         .shadow(color: .black.opacity(0.22), radius: 14, y: 4)
+        .onChange(of: query) { _, _ in selection = 0 }
+        .onChange(of: scope) { _, _ in
+            selection = 0
+            inputFocused = true
+        }
+        .onChange(of: results.count) { _, count in
+            selection = min(selection, max(0, count - 1))
+        }
         .onAppear { inputFocused = true }
     }
 
+    private var emptyMessage: String {
+        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            switch scope {
+            case .favorites: return _L("在文件或标签上右键添加收藏", "Right-click a file or tab to add it to Favorites")
+            case .recent: return _L("打开过的笔记会出现在这里", "Opened notes will appear here")
+            case .all: break
+            }
+        }
+        return _L("没有匹配文件", "No matching files")
+    }
+
     private func move(_ d: Int) {
+        let items = self.items
         guard !items.isEmpty else { return }
         selection = (selection + d + items.count) % items.count
     }
 
     private func open() {
+        let items = self.items
         guard items.indices.contains(selection) else { return }
-        store.openNote(items[selection].id)
+        open(items[selection].id)
+    }
+
+    private func open(_ id: String) {
+        mainViewKind = "editor"
+        store.openNote(id)
         isPresented = false
     }
 }
@@ -92,19 +153,21 @@ private struct QuickOpenRow: View {
     let folder: String
     let active: Bool
     let isSelected: Bool
+    let favorite: Bool
     let open: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: "note.text")
+            Image(systemName: Workspace.fileSymbol(for: (item.id as NSString).pathExtension))
                 .font(.system(size: 12))
                 .foregroundStyle(active ? appAppearance.accent : Color.secondary)
-            Text(item.title.isEmpty ? _L("无标题", "Untitled") : item.title)
+            Text((item.id as NSString).lastPathComponent)
                 .font(.system(size: 13))
                 .lineLimit(1)
+            if favorite { Image(systemName: "star.fill").font(.caption2).foregroundStyle(appAppearance.accent) }
             Spacer()
             if !folder.isEmpty {
-                Text(folder)
+                Text(folder).lineLimit(1).truncationMode(.middle)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }

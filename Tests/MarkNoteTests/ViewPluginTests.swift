@@ -5,6 +5,25 @@ import XCTest
 final class ViewPluginTests: XCTestCase {
 
     @MainActor
+    func testAssetCleanupChecksDraftAndUncachedNotes() throws {
+        let (store, root) = try TestEnv.makeStore()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let assets = root.appendingPathComponent("source/img", isDirectory: true)
+        try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
+        try Data().write(to: assets.appendingPathComponent("draft.jpg"))
+        try Data().write(to: assets.appendingPathComponent("large.jpg"))
+        let largeNote = root.appendingPathComponent("large.md")
+        let text = String(repeating: "x", count: 520 * 1024) + "\n![large](source/img/large.jpg)"
+        try text.write(to: largeNote, atomically: true, encoding: .utf8)
+        XCTAssertTrue(store.createNote(title: "draft.md", category: ""))
+        store.textChanged("![draft](source/img/draft.jpg)")
+
+        let counts = store.assetReferenceCounts(verifyOnDisk: true)
+        XCTAssertEqual(counts["draft.jpg"], 1)
+        XCTAssertEqual(counts["large.jpg"], 1)
+    }
+
+    @MainActor
     private func makePackage(_ viewsJSON: String, manifestID: String = "view-test") throws -> (PluginManager, URL) {
         let (_, temp) = try TestEnv.makeStore()
         let dir = temp.appendingPathComponent(".plugins/\(manifestID)", isDirectory: true)

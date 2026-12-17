@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import MarkNote
 
@@ -107,6 +108,26 @@ final class NoteTemplateTests: XCTestCase {
         XCTAssertEqual(plan.current?.count, first.count - 2)
     }
 
+    @MainActor
+    func testNativeEditorSelectsEmojiFieldsAndUpdatesOffsets() throws {
+        let template = NoteTemplate(id: "emoji", name: "Emoji", nameEn: nil, icon: "doc", category: "Test",
+                                    desc: "", descEn: nil, body: "🌿 <#主题:👍🏽#> / <#正文:文字#>{{cursor}}",
+                                    bodyEn: nil, fileName: nil, folder: nil)
+        let expansion = NoteTemplateEngine.expand(template, context: TemplateContext())
+        let view = MarkdownTextView(frame: .zero)
+        view.string = expansion.text
+        view.startFill(TemplateFillPlan(expansion: expansion))
+
+        XCTAssertEqual((view.string as NSString).substring(with: view.selectedRange()), "👍🏽")
+        view.insertText("新", replacementRange: view.selectedRange())
+
+        var plan = try XCTUnwrap(view.fillPlan)
+        let second = try XCTUnwrap(plan.advance(1))
+        XCTAssertEqual((view.string as NSString).substring(with: NSRange(location: second.lowerBound, length: second.count)), "文字")
+        XCTAssertNotNil(plan.advance(-1))
+        XCTAssertEqual(plan.cursor, view.string.utf16.count)
+    }
+
     // MARK: - 工作台落盘
 
     @MainActor
@@ -123,16 +144,16 @@ final class NoteTemplateTests: XCTestCase {
         // 填空计划登记到了这篇笔记上（编辑器装载后会取走）
         XCTAssertNotNil(store.consumePendingFill(for: id))
         XCTAssertNil(store.consumePendingFill(for: id), "取过一次就清掉，避免重复进填空")
+        XCTAssertEqual(store.createNoteFromTemplate(tpl, context: TemplateContext(now: fixedDate), filename: "旅行"),
+                       "日记/旅行.md")
+        XCTAssertEqual(store.createNoteFromTemplate(tpl, context: TemplateContext(now: fixedDate), filename: "旅行"),
+                       "日记/旅行 (1).md")
     }
 
     // MARK: - 市场模板包
 
-    /// 模板插件已暂停（2026-10-04 用户决定「先不要，不实用」）：
-    /// - 包必须仍留在仓库，内容仍要过质量门槛（变量白名单、文件名规则、动态内容）——自检不依赖注册
-    /// - 暂停期内即使把包装进工作台也不注册（PluginManager 跳过 kind = templates）
-    /// 恢复插件时，把最后的「不注册」断言改回「注册出模板」即可。
     @MainActor
-    func testMarketTemplatePackagesQualityGateWhilePaused() throws {
+    func testMarketTemplatePackagesRegisterOnlyWhenEnabled() throws {
         let market = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("plugins-market")
@@ -158,18 +179,20 @@ final class NoteTemplateTests: XCTestCase {
                               "\(name)/\(spec.name)：至少要有一处动态内容")
             }
 
-            // 暂停期行为：装上也注册不出来
+            // 安装后默认不加载，启用后才可用于新建。
             let (_, temp) = try TestEnv.makeStore()
             defer { try? FileManager.default.removeItem(at: temp) }
             let dest = temp.appendingPathComponent(".plugins/\(name)")
             try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
             try FileManager.default.copyItem(at: src, to: dest)
+            UserDefaults.standard.removeObject(forKey: "pluginEnabled.\(name)")
+            pm.scan(workspaceDir: temp)
+            XCTAssertTrue(pm.allTemplates().filter { $0.id.hasPrefix("tpl-\(name)-") }.isEmpty)
             UserDefaults.standard.set(true, forKey: "pluginEnabled.\(name)")
             defer { UserDefaults.standard.removeObject(forKey: "pluginEnabled.\(name)") }
             pm.scan(workspaceDir: temp)
-            XCTAssertTrue(pm.allTemplates().filter { $0.id.contains(name) }.isEmpty,
-                          "\(name)：模板插件处于暂停期，不应注册")
+            XCTAssertEqual(pm.allTemplates().filter { $0.id.hasPrefix("tpl-\(name)-") }.count, specs.count)
         }
     }
 }

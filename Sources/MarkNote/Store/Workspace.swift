@@ -118,7 +118,7 @@ enum Workspace {
     /// 扩展名 → source/<type> 归类（可扩展；未列出 → other）
     static func sourceFolder(for ext: String) -> String {
         switch ext.lowercased() {
-        case "png", "jpg", "jpeg", "gif", "webp", "heic", "bmp", "tiff", "svg", "ico": return "image"
+        case "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "avif", "bmp", "tiff", "tif", "svg", "ico": return "image"
         case "doc", "docx", "pages", "rtf", "odt", "wps": return "doc"
         case "pdf": return "pdf"
         case "mp4", "mov", "m4v", "webm", "mkv", "avi": return "mp4"

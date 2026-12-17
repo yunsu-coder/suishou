@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import AppKit
 import Observation
 import UniformTypeIdentifiers
@@ -21,6 +22,21 @@ private enum ImgInline {
 @MainActor
 @Observable
 final class NotesStore {
+    struct CollectedBatch {
+        let id = UUID()
+        let root: URL
+        let paths: Set<String>
+    }
+    struct ExcerptJump {
+        let id = UUID()
+        let noteID: String
+        let range: NSRange
+        let revision: Int
+    }
+    var excerptJump: ExcerptJump?
+    var pendingAssetBatch: CollectedBatch?
+    private(set) var assetLibrary = AssetLibrary()
+
 
     // MARK: - 状态
 
@@ -41,12 +57,14 @@ final class NotesStore {
     /// 冲突已提示但用户「稍后处理」：自动保存暂停，退出/切换时另存副本兜底
     private(set) var conflictHandled = false
 
-    var notesDir: URL {
+    private(set) var notesDir: URL {
         didSet {
+            pendingAssetBatch = nil
+            excerptJump = nil
+            assetLibrary = AssetLibrary(root: notesDir)
             PluginManager.shared.scan(workspaceDir: notesDir)
             UserDefaults.standard.set(notesDir.path, forKey: Self.kDirKey)
             rememberWorkspace(notesDir.path)
-            flush()
             externalConflict = false
             conflictHandled = false
             loadedExternalFingerprint = nil
@@ -78,6 +96,8 @@ final class NotesStore {
     private var reloadWorkItem: DispatchWorkItem?
     @ObservationIgnored
     private let ioQueue = DispatchQueue(label: "marknote.io", qos: .userInitiated)
+    @ObservationIgnored
+    private var lastSyncedPluginThemeID: String?
 
     // MARK: - 初始化
 
@@ -86,6 +106,7 @@ final class NotesStore {
         let def = Self.defaultNotesDir()
         notesDir = path.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? def
         prepareDirectory(def)
+        assetLibrary = AssetLibrary(root: notesDir)
         PluginManager.shared.scan(workspaceDir: notesDir)
         // 多工作台历史载入
         if let data = UserDefaults.standard.data(forKey: Self.rootsKey),
@@ -95,9 +116,11 @@ final class NotesStore {
         rememberWorkspace(notesDir.path)
         reloadIndex()
         loadCategories()
+        restoreNavigationLists()
         restoreTabs()
         registerActiveThemeFonts()
         loadThemeFonts()
+        lastSyncedPluginThemeID = PluginManager.shared.enabledTheme()?.id
         startWatch()
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             self?.flush()
@@ -105,6 +128,16 @@ final class NotesStore {
         // 兜底：窗口激活时刷新索引（FS watch 尚未覆盖的跨应用改动）
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.reloadIndex()
+        }
+        // 插件启停 / 切换工作台后若当前激活主题变更，同步注册字体并递增 themeVersion
+        NotificationCenter.default.addObserver(forName: PluginManager.changedNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            let nextID = PluginManager.shared.enabledTheme()?.id
+            guard nextID != self.lastSyncedPluginThemeID else { return }
+            self.lastSyncedPluginThemeID = nextID
+            self.registerActiveThemeFonts()
+            self.loadThemeFonts()
+            self.themeVersion += 1
         }
     }
 
@@ -228,6 +261,9 @@ final class NotesStore {
         // 排序固定按更新时间（排序模块已按产品决策移除）
         // C-04：捕获当前已加载文件 id（后台扫描时同步指纹，主线程比对冲突）
         let loadedID = loadedNoteID
+        let fingerprint = loadedExternalFingerprint
+        let cached = fullTextCache
+        let metadata = scanMeta
         ioQueue.async { [weak self] in
             guard let self else { return }
             PerfLog.bump("索引刷新次数")
@@ -245,6 +281,7 @@ final class NotesStore {
             // 文件指纹（mtime + size）没变就只 stat、不重读预览/全文，避免"每次保存 → 全库重读"
             var loadedDiskFingerprint: String? = nil
             let textExts = Workspace.textExtensions
+            var nextCache: [String: Data] = [:]
             var nextMeta: [String: (m: TimeInterval, s: UInt64, preview: String)] = [:]
             for f in Workspace.walk(dir) {
                 let attrs = try? FileManager.default.attributesOfItem(atPath: f.path)
@@ -255,7 +292,7 @@ final class NotesStore {
                 let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
                 let size = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
                 let id = Workspace.relativeID(f, root: dir)
-                let prev = self.scanMeta[f.path]
+                let prev = metadata[f.path]
                 let unchanged = prev.map { $0.m == mtime && $0.s == size } ?? false
                 var preview = ""
                 if isText {
@@ -278,24 +315,24 @@ final class NotesStore {
                                            created: created,
                                            updated: updated, category: Workspace.folderLabel(for: f, root: dir)))
                 // 全文缓存：仅文本类且 ≤512KB（工作台媒体库绝不进内存）；指纹没变且已有缓存 → 不重读
-                if isText, size <= 512 * 1024,
-                   !(unchanged && self.fullTextCache[id] != nil) {
-                    if let data = try? Data(contentsOf: f), self.fullTextCache[id] != data {
-                        self.fullTextCache[id] = data
-                    }
+                if isText, size <= 512 * 1024 {
+                    nextCache[id] = (unchanged ? cached[id] : nil) ?? (try? Data(contentsOf: f))
                 }
                 // C-04：已加载文件的磁盘指纹（外部改动比对）—— 仅算当前文件
                 if let lID = loadedID, id == lID {
                     loadedDiskFingerprint = Self.md5hex((try? Data(contentsOf: f)) ?? Data())
                 }
             }
-            self.scanMeta = nextMeta
             // 排序：更新时间 / 创建时间 / 手动（notes/.order.json 持久化）
             items.sort(by: { (self.parseTime($0.updated) ?? .distantPast) > (self.parseTime($1.updated) ?? .distantPast) })
             DispatchQueue.main.async {
                 guard token == self.reloadToken else { return } // 过期请求丢弃
+                self.scanMeta = nextMeta
+                self.fullTextCache = nextCache
                 self.loadCategories() // 与索引一起刷新（含外部修改）
-                if let sel = self.selectedNoteID, !items.contains(where: { $0.id == sel }) {
+                if let sel = self.loadedNoteID, !self.dirty,
+                   !items.contains(where: { $0.id == sel }),
+                   !FileManager.default.fileExists(atPath: self.noteURL(sel).path) {
                     // 当前文件已被外部删除：退出编辑
                     self.selectedNoteID = nil
                     self.loadedNoteID = nil
@@ -305,6 +342,7 @@ final class NotesStore {
                     self.loadedExternalFingerprint = nil
                 }
                 self.index = items
+                guard loadedID == self.loadedNoteID, fingerprint == self.loadedExternalFingerprint else { return }
                 self.detectExternalConflict(diskFingerprint: loadedDiskFingerprint)
             }
         }
@@ -315,7 +353,7 @@ final class NotesStore {
     private var fullTextCache: [String: Data] = [:]
 
     /// 索引扫描的"文件指纹"缓存：path → (mtime, size, 预览文本)。
-    /// 文件没变就不重读预览/全文 —— 每次刷新只 stat，不再把全库重读一遍（仅在 ioQueue 上读写）。
+    /// 文件没变就不重读预览/全文 —— 每次刷新只 stat，不再把全库重读一遍（扫描时使用不可变快照）。
     @ObservationIgnored
     private var scanMeta: [String: (m: TimeInterval, s: UInt64, preview: String)] = [:]
 
@@ -343,7 +381,7 @@ final class NotesStore {
             guard let items = try? FileManager.default.contentsOfDirectory(
                 at: dir, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
             for u in items where !u.lastPathComponent.hasPrefix(".") {
-                guard let isDir = (try? u.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory, isDir
+                guard let values = try? u.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]), values.isDirectory == true, values.isSymbolicLink != true
                 else { continue }
                 out.append(NoteCategory(id: Workspace.relativeID(u, root: notesDir),
                                         name: u.lastPathComponent,
@@ -383,22 +421,42 @@ final class NotesStore {
         return (note, Self.md5hex(data))
     }
 
-    private func writeNote(_ note: Note) {
-        let fm = FileManager.default
-        try? fm.createDirectory(at: noteURL(note.id).deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? note.content.write(to: noteURL(note.id), atomically: true, encoding: .utf8)
+    private(set) var saveError: String?
+
+    private func writeText(_ text: String, to id: String, creating: Bool = false) -> Bool {
+        let url = noteURL(id)
+        do {
+            try ioQueue.sync {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if !creating { try snapshotNote(id) }
+                try Data(text.utf8).write(to: url, options: creating ? .withoutOverwriting : .atomic)
+            }
+            return true
+        } catch {
+            let message = _L("写入失败：", "Write failed: ") + url.lastPathComponent + " · " + error.localizedDescription
+            if !creating && id == loadedNoteID { saveError = message }
+            showHint(message)
+            return false
+        }
     }
 
-    private func snapshotNote(_ id: String) {
+    private func snapshotNote(_ id: String, draft: String? = nil) throws {
         let src = noteURL(id)
-        guard FileManager.default.fileExists(atPath: src.path) else { return }
+        let fm = FileManager.default
+        guard draft != nil || fm.fileExists(atPath: src.path) else { return }
         let safeID = id.replacingOccurrences(of: "/", with: "__")
         let verDir = notesDir.appendingPathComponent(".versions/\(safeID)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: verDir, withIntermediateDirectories: true)
-        let ts = String(Int(Date().timeIntervalSince1970 * 1000))
-        let dest = verDir.appendingPathComponent(ts + ".md")
-        try? FileManager.default.removeItem(at: dest)
-        try? FileManager.default.copyItem(at: src, to: dest)
+        try fm.createDirectory(at: verDir, withIntermediateDirectories: true)
+        let latest = (try fm.contentsOfDirectory(atPath: verDir.path))
+            .compactMap { Int(($0 as NSString).deletingPathExtension) }.max() ?? 0
+        let now = Int(Date().timeIntervalSince1970 * 1000)
+        let ts = max(now, latest < Int.max ? latest + 1 : now)
+        let dest = verDir.appendingPathComponent("\(ts).md")
+        if let draft {
+            try Data(draft.utf8).write(to: dest, options: .withoutOverwriting)
+        } else {
+            try fm.copyItem(at: src, to: dest)
+        }
         pruneVersions(verDir)
     }
 
@@ -423,14 +481,71 @@ final class NotesStore {
     // MARK: - 浏览器式标签页（打开即建 tab；点击上方切换；⌘W 关闭）
 
     private(set) var openTabs: [String] = []
+    private(set) var closedTabs: [String] = []
 
-    private func restoreTabs() {
-        guard let data = UserDefaults.standard.data(forKey: "openTabs"),
-              let ids = try? JSONDecoder().decode([String].self, from: data) else { return }
-        let valid = ids.filter { id in index.contains(where: { $0.id == id }) }
-        openTabs = valid
+    private(set) var favoriteNoteIDs: [String] = []
+    private(set) var recentNoteIDs: [String] = []
+
+    private var navigationKey: String { "navigation." + notesDir.standardizedFileURL.path }
+
+    private func restoreNavigationLists() {
+        let defaults = UserDefaults.standard
+        favoriteNoteIDs = defaults.stringArray(forKey: navigationKey + ".favorites") ?? []
+        recentNoteIDs = defaults.stringArray(forKey: navigationKey + ".recent") ?? []
     }
 
+    func isFavorite(_ id: String) -> Bool { favoriteNoteIDs.contains(id) }
+
+    func toggleFavorite(_ id: String) {
+        if isFavorite(id) {
+            favoriteNoteIDs.removeAll { $0 == id }
+        } else {
+            guard validRelativePath(id), FileManager.default.fileExists(atPath: noteURL(id).path) else { return }
+            favoriteNoteIDs.insert(id, at: 0)
+        }
+        persistNavigationLists()
+    }
+
+    func indexedNotes(inOrder ids: [String]) -> [NoteIndexItem] {
+        let byID = Dictionary(index.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return ids.compactMap { byID[$0] }
+    }
+
+    private func recordOpen(_ id: String) {
+        guard recentNoteIDs.first != id else { return }
+        recentNoteIDs.removeAll { $0 == id }
+        recentNoteIDs.insert(id, at: 0)
+        if recentNoteIDs.count > 40 { recentNoteIDs.removeLast(recentNoteIDs.count - 40) }
+        persistNavigationLists()
+    }
+
+    private func persistNavigationLists() {
+        UserDefaults.standard.set(favoriteNoteIDs, forKey: navigationKey + ".favorites")
+        UserDefaults.standard.set(recentNoteIDs, forKey: navigationKey + ".recent")
+    }
+
+    private var tabsKey: String { "openTabs." + notesDir.standardizedFileURL.path }
+
+    private func restoreTabs() {
+        closedTabs = (UserDefaults.standard.stringArray(forKey: tabsKey + ".closed") ?? [])
+            .filter { validRelativePath($0) && FileManager.default.fileExists(atPath: noteURL($0).path) }
+        // 启动时异步索引还没返回，直接验证已打开的少量文件。
+        guard let data = UserDefaults.standard.data(forKey: tabsKey),
+              let ids = try? JSONDecoder().decode([String].self, from: data) else { return }
+        var seen = Set<String>()
+        openTabs = ids.filter { id in
+            var directory: ObjCBool = false
+            let ext = (id as NSString).pathExtension.lowercased()
+            return validRelativePath(id) && (ext.isEmpty || Workspace.textExtensions.contains(ext)) &&
+                seen.insert(id).inserted &&
+                FileManager.default.fileExists(atPath: noteURL(id).path, isDirectory: &directory) &&
+                !directory.boolValue
+        }
+        let previous = UserDefaults.standard.string(forKey: tabsKey + ".active")
+        if let id = previous.flatMap({ openTabs.contains($0) ? $0 : nil }) ?? openTabs.last {
+            openNote(id)
+        }
+    }
 
     // MARK: - 树行投影（UI 供 NSTableView 使用）
 
@@ -438,7 +553,7 @@ final class NotesStore {
     // MARK: - 手动排序（拖拽排序，持久化 `.order.json`）
 
     /// 手动顺序（扁平 id 列表；只影响目录内的相对顺序）
-    @ObservationIgnored private var manualOrder: [String] = []
+    private var manualOrder: [String] = []
     @ObservationIgnored private var manualOrderRoot: String?
 
     private func loadManualOrderIfNeeded() {
@@ -448,7 +563,8 @@ final class NotesStore {
         if let data = try? Data(contentsOf: url),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let list = obj["order"] as? [String] {
-            manualOrder = list
+            var seen = Set<String>()
+            manualOrder = list.filter { seen.insert($0).inserted }
         } else {
             manualOrder = []
         }
@@ -467,19 +583,23 @@ final class NotesStore {
         loadManualOrderIfNeeded()
         guard !ids.isEmpty, !ids.contains(targetID) else { return }
         let targetFolder = (targetID as NSString).deletingLastPathComponent
-        for id in ids {
-            let folder = (id as NSString).deletingLastPathComponent
-            if folder != targetFolder { assignCategory(id, targetFolder) }
+        var seen = Set<String>()
+        var moving: [String] = []
+        for id in ids where seen.insert(id).inserted {
+            if (id as NSString).deletingLastPathComponent == targetFolder {
+                moving.append(id)
+            } else if let moved = moveFile(id, into: targetFolder) {
+                moving.append(moved)
+            }
         }
-        // 当前生效顺序 = 未记录项（时间序）+ 已记录项（手动序）
-        let timeSorted = index.map(\.id)
-        let known = manualOrder.filter { timeSorted.contains($0) }
-        let knownSet = Set(known)
-        var list = timeSorted.filter { !knownSet.contains($0) }
-        list += known
-        let moving = ids.filter { list.contains($0) }
         guard !moving.isEmpty else { return }
-        list.removeAll { moving.contains($0) }
+        let movingSet = Set(moving)
+        let timeSorted = index.map(\.id)
+        let present = Set(timeSorted)
+        let known = manualOrder.filter { present.contains($0) }
+        let knownSet = Set(known)
+        var list = timeSorted.filter { !knownSet.contains($0) } + known
+        list.removeAll { movingSet.contains($0) }
         guard let at = list.firstIndex(of: targetID) else { return }
         list.insert(contentsOf: moving, at: at)
         manualOrder = list
@@ -493,9 +613,13 @@ final class NotesStore {
         }
         // 工作台语义：通用递归目录树（source/ 及嵌套资源目录与普通文件夹同等渲染）
         var out: [TreeRow] = []
-        let folderSet = Set(categories.map(\.id))
+        let folders = Dictionary(grouping: categories) { ($0.id as NSString).deletingLastPathComponent }
+        func children(of id: String) -> [NoteCategory] {
+            (folders[id] ?? []).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
         let itemsByFolder = Dictionary(grouping: filteredIndex, by: { $0.category })
 
+        let rank = Dictionary(uniqueKeysWithValues: manualOrder.enumerated().map { ($0.element, $0.offset) })
         func directChildren(_ folder: String) -> [NoteIndexItem] {
             let items = itemsByFolder[folder] ?? []
             let filtered = items.filter {
@@ -505,7 +629,6 @@ final class NotesStore {
                 return !rest.contains("/")
             }
             // 手动排序（拖拽）：已记录的按记录顺序；未记录的新文件排最前（保持时间序）
-            let rank = Dictionary(uniqueKeysWithValues: manualOrder.enumerated().map { ($0.element, $0.offset) })
             return filtered.enumerated().sorted { a, b in
                 let ra = rank[a.element.id]
                 let rb = rank[b.element.id]
@@ -517,49 +640,84 @@ final class NotesStore {
                 }
             }.map { $0.element }
         }
-        func addFolder(_ id: String, level: Int) {
-            guard let cat = categories.first(where: { $0.id == id }) else { return }
-            let isOpen = !folded.contains(id)
-            out.append(.folder(cat, count: directChildren(id).count, isOpen: isOpen, level: level))
+        func addFolder(_ cat: NoteCategory, level: Int) {
+            let isOpen = !folded.contains(cat.id)
+            out.append(.folder(cat, count: itemsByFolder[cat.id]?.count ?? 0, isOpen: isOpen, level: level))
             guard isOpen else { return }
-            let kids = folderSet
-                .filter { $0.hasPrefix(id + "/") && !$0.dropFirst(id.count + 1).contains("/") }
-                .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-            for k in kids { addFolder(k, level: level + 1) }
-            for it in directChildren(id) { out.append(.note(it, level: level + 1)) }
+            for child in children(of: cat.id) { addFolder(child, level: level + 1) }
+            for item in directChildren(cat.id) { out.append(.note(item, level: level + 1)) }
         }
-        // 顶层 = 所有一级目录（含 source）+ 根目录文件
-        let tops = folderSet.filter { !$0.contains("/") }
-            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-        for t in tops { addFolder(t, level: 0) }
+        for top in children(of: "") { addFolder(top, level: 0) }
         for it in directChildren("") { out.append(.note(it, level: 0)) }
         return out
     }
 
     private func persistTabs() {
         if let data = try? JSONEncoder().encode(openTabs) {
-            UserDefaults.standard.set(data, forKey: "openTabs")
+            UserDefaults.standard.set(data, forKey: tabsKey)
+            UserDefaults.standard.set(loadedNoteID, forKey: tabsKey + ".active")
+            UserDefaults.standard.set(closedTabs, forKey: tabsKey + ".closed")
         }
     }
 
     func closeTab(_ id: String) {
         guard let i = openTabs.firstIndex(of: id) else { return }
+        if loadedNoteID == id && !flush() { return }
         openTabs.remove(at: i)
+        rememberClosedTab(id)
         if loadedNoteID == id {
             let neighbor = openTabs.isEmpty ? nil : openTabs[min(max(i - 1, 0), openTabs.count - 1)]
-            if let neighbor, let note = ioQueue.sync(execute: { self.readNote(neighbor) }) {
-                loadedNoteID = neighbor
-                selectedNoteID = neighbor
-                workingText = note.content
-                currentTitle = note.title
-                dirty = false
-            } else {
+            if let neighbor {
+                openNote(neighbor)
+            }
+            if loadedNoteID == id {
+                lastSavedAt = nil
+                setConflictResolved(fingerprint: nil)
                 loadedNoteID = nil
                 selectedNoteID = nil
+                selectedNoteIDs = []
                 workingText = ""
+                currentTitle = ""
+                previewMedium = nil
+                dirty = false
             }
         }
         persistTabs()
+    }
+
+    private func rememberClosedTab(_ id: String) {
+        closedTabs.removeAll { $0 == id }
+        closedTabs.insert(id, at: 0)
+        if closedTabs.count > 20 { closedTabs.removeLast(closedTabs.count - 20) }
+    }
+
+    func reopenClosedTab() {
+        closedTabs.removeAll { id in
+            openTabs.contains(id) || !FileManager.default.fileExists(atPath: noteURL(id).path)
+        }
+        if let id = closedTabs.first { openNote(id) }
+        persistTabs()
+    }
+
+    func closeOtherTabs(keeping id: String) {
+        guard openTabs.contains(id) else { return }
+        if loadedNoteID != id || previewMedium != nil { openNote(id) }
+        guard loadedNoteID == id, previewMedium == nil else { return }
+        for sibling in openTabs.reversed() where sibling != id {
+            rememberClosedTab(sibling)
+        }
+        openTabs = [id]
+        persistTabs()
+    }
+
+    func selectAdjacentTab(_ direction: Int) {
+        guard !openTabs.isEmpty else { return }
+        guard let id = loadedNoteID, let index = openTabs.firstIndex(of: id) else {
+            openNote(direction < 0 ? openTabs[openTabs.count - 1] : openTabs[0])
+            return
+        }
+        let offset = direction < 0 ? -1 : 1
+        openNote(openTabs[(index + offset + openTabs.count) % openTabs.count])
     }
 
     /// Tab 标题：当前装载的直接用内存标题（改名即时），其余从索引取
@@ -580,10 +738,15 @@ final class NotesStore {
         if id == loadedNoteID {
             return currentTitle.isEmpty ? _L("无标题", "Untitled") : currentTitle
         }
-        return index.first { $0.id == id }?.title ?? _L("无标题", "Untitled")
+        return index.first { $0.id == id }?.title ?? Workspace.title(for: noteURL(id))
     }
 
     func closeCurrentTab() {
+        if previewMedium != nil {
+            previewMedium = nil
+            selectedNoteIDs = Set([loadedNoteID].compactMap { $0 })
+            return
+        }
         if let id = loadedNoteID { closeTab(id) }
     }
     /// 文档内容版本号：每次"程序性换文档"（打开/恢复/导入）递增。
@@ -601,6 +764,13 @@ final class NotesStore {
     }
     private(set) var previewMedium: PreviewMedium?
 
+    var previewID: String? {
+        switch previewMedium {
+        case .image(let url), .video(let url): return Workspace.relativeID(url, root: notesDir)
+        case nil: return nil
+        }
+    }
+
     // MARK: - 从模板新建（见 Models/NoteTemplate.swift）
 
     /// 待填空的字段计划：按笔记 id 暂存，编辑器装载完就取走（Tab 在字段间跳）
@@ -616,27 +786,28 @@ final class NotesStore {
     /// - Returns: 新笔记的相对 id（失败 nil）
     @discardableResult
     func createNoteFromTemplate(_ template: NoteTemplate, context: TemplateContext,
-                                selection: String? = nil) -> String? {
-        var ctx = context
-        ctx.selection = selection
-        let expansion = NoteTemplateEngine.expand(template, context: ctx)
-        let stem = NoteTemplateEngine.fileName(template, context: ctx)
-        let folderRaw = (template.folder ?? "").trimmed
-        let folder = folderRaw.isEmpty ? nil : NotesStore.noteStem(folderRaw)
-        let dir = folder.map { notesDir.appendingPathComponent($0, isDirectory: true) } ?? notesDir
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let name = Workspace.uniqueName(in: dir, fileName: "\(stem).md")
-            try expansion.text.write(to: dir.appendingPathComponent(name),
-                                     atomically: true, encoding: .utf8)
-            let id = folder.map { "\($0)/\(name)" } ?? name
-            reloadIndex()
-            openNote(id)
-            if expansion.hasFields { pendingFill = (id, TemplateFillPlan(expansion: expansion)) }
-            return id
-        } catch {
-            return nil
+                                selection: String? = nil, filename: String? = nil) -> String? {
+        guard flush() else { return nil }
+        let folder = (template.folder ?? "").trimmed
+        guard folder.isEmpty || validRelativePath(folder) else { return nil }
+        var context = context
+        context.folder = folder.isEmpty ? nil : folder
+        context.selection = selection ?? context.selection
+        let expansion = NoteTemplateEngine.expand(template, context: context)
+        let requestedName = (filename ?? "").trimmed
+        let overrideName = requestedName.isEmpty ? "" : Self.noteStem(requestedName)
+        let suggestedName = overrideName.isEmpty ? NoteTemplateEngine.fileName(template, context: context) : overrideName
+        let stem = suggestedName.isEmpty ? _L("无标题", "Untitled") : suggestedName
+        let directory = folder.isEmpty ? notesDir : noteURL(folder)
+        let name = Workspace.uniqueName(in: directory, fileName: "\(stem).md")
+        let id = folder.isEmpty ? name : folder + "/" + name
+        guard writeText(expansion.text, to: id, creating: true) else { return nil }
+        if expansion.hasFields || expansion.cursor != nil {
+            pendingFill = (id, TemplateFillPlan(expansion: expansion))
         }
+        reloadIndex()
+        openNote(id)
+        return id
     }
 
     func openNote(_ id: String) {
@@ -645,39 +816,58 @@ final class NotesStore {
         let textual = Workspace.textExtensions
         let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "bmp", "svg"]
         let videoExts: Set<String> = ["mp4", "mov", "m4v", "webm", "mkv", "avi"]
-        previewMedium = nil
-        if imageExts.contains(ext) {
-            previewMedium = .image(noteURL(id))
-            currentTitle = Workspace.title(for: noteURL(id))
-            return
-        }
-        if videoExts.contains(ext) {
-            previewMedium = .video(noteURL(id))
-            currentTitle = Workspace.title(for: noteURL(id))
+        if imageExts.contains(ext) || videoExts.contains(ext) {
+            guard FileManager.default.fileExists(atPath: noteURL(id).path), flush() else { return }
+            selectedNoteIDs = [id]
+            previewMedium = imageExts.contains(ext) ? .image(noteURL(id)) : .video(noteURL(id))
+            recordOpen(id)
             return
         }
         if !textual.contains(ext) && !ext.isEmpty {
             // 有扩展名但不属于文本类（图片/视频走前面；其余交给系统）
-            NSWorkspace.shared.open(noteURL(id))
+            if NSWorkspace.shared.open(noteURL(id)) { recordOpen(id) }
             return
         }
+        previewMedium = nil
         // 无扩展名（用户按「不自动补全 .md」创建）→ 按文本编辑
-        guard loadedNoteID != id else { return } // 已装载同一篇 → 幂等返回
-        flush()
+        if loadedNoteID == id {
+            currentTitle = Workspace.title(for: noteURL(id))
+            recordOpen(id)
+            // 标签状态曾经失步时，重新点同一文件也要能自愈（不能只靠“已装载”直接返回）。
+            selectedNoteID = id
+            selectedNoteIDs = [id]
+            if !openTabs.contains(id) {
+                openTabs.append(id)
+                persistTabs()
+            }
+            return
+        }
+        guard flush() else {
+            selectedNoteID = loadedNoteID
+            selectedNoteIDs = Set([loadedNoteID].compactMap { $0 })
+            return
+        }
         let perfT0 = CFAbsoluteTimeGetCurrent()
         guard let (note, diskFingerprint) = ioQueue.sync(execute: { readNoteWithFingerprint(id) }) else {
             // 轻提示（不阻塞）；自愈：清选中 + 手动序幽灵 + 刷新列表
             showHint(_L("读取失败：文件不存在（可能已被删除）", "Failed to read: the file does not exist (it may have been deleted)"))
             selectedNoteIDs.remove(id)
+            selectedNoteID = loadedNoteID
 
             reloadIndex()
             return
         }
         loadedNoteID = id
+        closedTabs.removeAll { $0 == id }
+        recordOpen(id)
         selectedNoteID = id // 与列表状态汇合（幂等）
-        if !openTabs.contains(id) { openTabs.append(id); persistTabs() }
+        selectedNoteIDs = [id]
+        if !openTabs.contains(id) { openTabs.append(id) }
+        persistTabs()
         workingText = note.content
         currentTitle = note.title
+        lastSavedAt = nil
+        saveError = nil
         dirty = false
         documentRevision += 1
         // C-04：记录磁盘指纹供外部改动检测（读取时顺手算好，不重复读文件）；换文档即清冲突
@@ -686,6 +876,13 @@ final class NotesStore {
         conflictHandled = false
         // 注意：不再重排列表 —— 打开文件不改变用户排序
         PerfLog.record("打开文件", (CFAbsoluteTimeGetCurrent() - perfT0) * 1000)
+    }
+
+    // SwiftUI 转场期间旧编辑器可能仍收到输入法或撤销回调。
+    func acceptEdit(_ text: String, noteID: String?, revision: Int) {
+        guard let noteID, loadedNoteID == noteID, revision == documentRevision,
+              text != workingText else { return }
+        textChanged(text)
     }
 
     /// 编辑器内容变化入口（NSTextView onTextChange 回调用）
@@ -707,7 +904,7 @@ final class NotesStore {
 
     /// 立即保存当前文件（自动保存 500ms 防抖、切换文件、退出前调用）
     func saveCurrent() {
-        guard let id = selectedNoteID else { return }
+        guard let id = loadedNoteID else { return }
         // C-04：外部冲突未处理时禁止自动落盘（避免覆盖外部修改）
         if externalConflict || conflictHandled {
             return
@@ -731,19 +928,12 @@ final class NotesStore {
             showHint(_L("该文件夹下已存在同名文件（标题已还原）", "A file with the same name already exists in this folder (title has been reverted)"))
             return
         }
-        let content = workingText
-        ioQueue.sync {
-            var note = readNote(id) ?? Note(id: id, title: title)
-            note.title = title
-            note.content = content
-            note.updated = Self.isoNow()
-            snapshotNote(id)  // 保存前快照（.versions/<id>/）
-            writeNote(note)   // 原子写文件（工作台语义）
-        }
+        guard writeText(workingText, to: id) else { return }
+        saveError = nil
         dirty = false
         lastSavedAt = Date()
         // C-04：自身写入后刷新指纹（否则 FS watch 回流会被误判为外部冲突）
-        loadedExternalFingerprint = currentFileFingerprint(id)
+        loadedExternalFingerprint = Self.md5hex(Data(workingText.utf8))
         updateIndexAfterSave(id)  // 性能：增量更新当前条目（不再全工作台重扫；FS watch 仍兜底异步全量）
     }
 
@@ -766,9 +956,8 @@ final class NotesStore {
         index.append(item)
         index.sort(by: { (parseTime($0.updated) ?? .distantPast) > (parseTime($1.updated) ?? .distantPast) })
         // 全文缓存同步（≤512KB 文本）
-        if let text = try? String(contentsOf: url, encoding: .utf8), text.utf8.count <= 512 * 1024 {
-            fullTextCache[id] = Data(text.utf8)
-        }
+        fullTextCache[id] = workingText.utf8.count <= 512 * 1024 ? Data(workingText.utf8) : nil
+        scanMeta[url.path] = nil
     }
 
     /// 用户显式保存（⌘S/菜单）：冲突时提醒并打开处理入口
@@ -778,11 +967,15 @@ final class NotesStore {
             reopenConflictPrompt()
             return
         }
+        guard dirty else { return }
+        autosaveTask?.cancel()
+        autosaveTask = nil
         saveCurrent()
     }
 
     /// 强制落盘（切换目录/退出前）
-    func flush() {
+    @discardableResult
+    func flush() -> Bool {
         autosaveTask?.cancel()
         autosaveTask = nil
         if dirty {
@@ -795,26 +988,22 @@ final class NotesStore {
         }
         // 同步等待写盘完成，避免旧内容覆盖新目录
         ioQueue.sync {}
+        return !dirty
     }
 
     /// 冲突期间的兜底落盘：当前内容另存为新文件（标题加后缀）
     private func saveConflictCopy() {
-        guard let id = selectedNoteID else { return }
-        let base = currentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = base.isEmpty ? _L("无标题（冲突副本）", "Untitled (Conflict Copy)") : _L("\(base)（冲突副本）", "\(base) (Conflict Copy)")
-        let cat = index.first { $0.id == id }?.category ?? ""
-        let copyID = cat.isEmpty ? (title + ".md") : (cat + "/" + title + ".md")
-        ioQueue.sync {
-            let url = noteURL(copyID)
-            do {
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try workingText.write(to: url, atomically: true, encoding: .utf8)
-            } catch {}
-        }
+        guard let id = loadedNoteID else { return }
+        let url = noteURL(id)
+        let dir = url.deletingLastPathComponent()
+        let title = url.deletingPathExtension().lastPathComponent + _L("（冲突副本）", " (Conflict Copy)")
+        let name = Workspace.uniqueName(in: dir, fileName: title + (url.pathExtension.isEmpty ? "" : "." + url.pathExtension))
+        let copyID = Workspace.relativeID(dir.appendingPathComponent(name), root: notesDir)
+        guard writeText(workingText, to: copyID, creating: true) else { return }
         reloadIndex()
         conflictHandled = false
         dirty = false
-        showHint(_L("检测到外部修改：当前内容已另存为「\(title)」", "External change detected: current content has been saved as \"\(title)\""))
+        showHint(_L("检测到外部修改：当前内容已另存为「\(name)」", "External change detected: current content has been saved as \"\(name)\""))
     }
 
     // MARK: - 导入
@@ -983,7 +1172,12 @@ final class NotesStore {
     /// 图片实际存到 `source/image/`；引用只写文件名，由 resolvedImageURL(for:) 在渲染时解析。
     @discardableResult
     func saveImage(_ data: Data, ext: String, noteID: String, preferredName: String? = nil) -> String? {
-        let dir = Workspace.ensureSourceDir(notesDir, ext: ext)
+        // 图站常把真实图片塞进 9999×9999 空白画布；入库时只裁异常画布，
+        // 普通图片保持原字节完全不动。
+        let normalized = ImageContentCropper.normalizedData(data, ext: ext)
+        let payload = normalized?.data ?? data
+        let outputExt = normalized?.ext ?? ext
+        let dir = Workspace.ensureSourceDir(notesDir, ext: outputExt)
         let baseName: String
         if let preferredName, !preferredName.isEmpty {
             let last = (preferredName as NSString).lastPathComponent
@@ -992,9 +1186,9 @@ final class NotesStore {
         } else {
             baseName = "img-\(Self.randomHex(3))"
         }
-        let name = Workspace.uniqueName(in: dir, fileName: "\(baseName).\(ext)")
+        let name = Workspace.uniqueName(in: dir, fileName: "\(baseName).\(outputExt)")
         do {
-            try data.write(to: dir.appendingPathComponent(name), options: .atomic)
+            try payload.write(to: dir.appendingPathComponent(name), options: .atomic)
             // 返回**未编码**的短相对路径；编码统一由 AssetSyntax.reference 处理（避免二次编码）
             return "img/\(name)"
         } catch {
@@ -1496,7 +1690,7 @@ final class NotesStore {
     /// 从其他工作台导入素材：**复制**进当前工作台 source/<type>/，同名自动加序号；原库只读。
     /// 返回（成功数，失败数）。
     @discardableResult
-    func importAssets(from urls: [URL]) -> (ok: Int, failed: Int) {
+    func importAssets(from urls: [URL], didImport: ((String) -> Void)? = nil) -> (ok: Int, failed: Int) {
         var ok = 0, failed = 0
         for src in urls {
             var isDir: ObjCBool = false
@@ -1507,6 +1701,8 @@ final class NotesStore {
             let name = Workspace.uniqueName(in: dir, fileName: src.lastPathComponent)
             do {
                 try FileManager.default.copyItem(at: src, to: dir.appendingPathComponent(name))
+                let folder = dir.lastPathComponent
+                didImport?((folder == "image" ? "img/" : "source/\(folder)/") + name)
                 ok += 1
             } catch {
                 failed += 1
@@ -1521,24 +1717,36 @@ final class NotesStore {
 
     /// 素材引用计数：扫描**当前工作台**已缓存的笔记正文，统计每个资源文件名被多少篇笔记提到。
     /// 只读缓存（不额外扫盘）；返回文件名 → 引用篇数。
-    func assetReferenceCounts() -> [String: Int] {
+    func assetReferenceCounts(verifyOnDisk: Bool = false) -> [String: Int] {
         var counts: [String: Int] = [:]
-        // 归一化后匹配：老引用里的空格 / 全角符号 / 百分号编码差异（｜ vs |、(2) vs %282%29）
-        // 也要算「被引用」，否则明明引用了却显示「未引用」（删素材时还会少提醒）。
-        let normalizedNames = assetNames.map { ($0, Self.normalizedMaterialName($0)) }
-        for (_, data) in fullTextCache {
-            guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { continue }
-            // 同一篇里重复提到只算一次
-            var seen = Set<String>()
-            let normalizedText = Self.normalizedMaterialName(text)
-            for (name, norm) in normalizedNames where !norm.isEmpty {
-                guard !seen.contains(name) else { continue }
-                if text.contains(name) || normalizedText.contains(norm) {
-                    seen.insert(name)
+        let normalizedNames = Set(assetNames).map { ($0, Self.normalizedMaterialName($0)) }
+        guard !normalizedNames.isEmpty else { return counts }
+
+        func countReferences(in body: String) {
+            guard !body.isEmpty else { return }
+            let normalized = Self.normalizedMaterialName(body)
+            for (name, matchingName) in normalizedNames where !matchingName.isEmpty {
+                if body.contains(name) || normalized.contains(matchingName) {
                     counts[name, default: 0] += 1
                 }
             }
         }
+
+        if verifyOnDisk {
+            // 清理前取实时内容，包含超过全文缓存上限的长笔记。
+            for url in Workspace.walk(notesDir) {
+                let ext = url.pathExtension.lowercased()
+                guard ext.isEmpty || Workspace.isEditorText(ext) else { continue }
+                let id = Workspace.relativeID(url, root: notesDir)
+                if id == loadedNoteID { continue }
+                if let body = TextDecoding.string(contentsOf: url) { countReferences(in: body) }
+            }
+        } else {
+            for (id, data) in fullTextCache where id != loadedNoteID {
+                if let body = String(data: data, encoding: .utf8) { countReferences(in: body) }
+            }
+        }
+        if loadedNoteID != nil { countReferences(in: workingText) }
         return counts
     }
 
@@ -1575,15 +1783,9 @@ final class NotesStore {
     /// 新建文件（空名）→ 根目录“无标题.md”，随后内联命名（VSCode）
     /// 同名已存在时自动加序号（无标题 (1).md…）——绝不覆盖已有文件
     func createNote() {
-        flush()
-        let base = _L("无标题", "Untitled")
-        var createdID = base + ".md"
-        ioQueue.sync {
-            let name = Workspace.uniqueName(in: notesDir, fileName: base + ".md")
-            let note = Note(id: name, title: (name as NSString).deletingPathExtension)
-            writeNote(note)
-            createdID = name
-        }
+        guard flush() else { return }
+        let createdID = Workspace.uniqueName(in: notesDir, fileName: _L("无标题", "Untitled") + ".md")
+        guard writeText("", to: createdID, creating: true) else { return }
         reloadIndex()
         openNote(createdID)
     }
@@ -1599,13 +1801,9 @@ final class NotesStore {
         guard !FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path) else {
             return false
         }
-        flush()
+        guard flush() else { return false }
         let id = category.isEmpty ? name : (category + "/" + name)
-        ioQueue.sync {
-            let url = noteURL(id)
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? "".write(to: url, atomically: true, encoding: .utf8)
-        }
+        guard writeText("", to: id, creating: true) else { return false }
         reloadIndex()
         openNote(id)
         return true
@@ -1626,9 +1824,56 @@ final class NotesStore {
         markDirty()
     }
 
-    /// 重命名文件 = 物理改名（同目录同名 → 拒绝返回 false）；当前打开的仅改标题（保存时写原名）
+    /// 目录和文件移动使用同一套路径映射，避免下一次保存重建旧路径。
+    private func remapFile(_ old: String, to dest: URL) {
+        let newID = Workspace.relativeID(dest, root: notesDir)
+        func remap(_ id: String) -> String {
+            if id == old { return newID }
+            return id.hasPrefix(old + "/") ? newID + String(id.dropFirst(old.count)) : id
+        }
+        remapBoardExcerpts(remap)
+        if let previewID, remap(previewID) != previewID {
+            let url = noteURL(remap(previewID))
+            switch previewMedium {
+            case .image: previewMedium = .image(url)
+            case .video: previewMedium = .video(url)
+            case nil: break
+            }
+        }
+        if let loaded = loadedNoteID, remap(loaded) != loaded {
+            loadedNoteID = remap(loaded)
+            currentTitle = Workspace.title(for: noteURL(remap(loaded)))
+        }
+        selectedNoteID = selectedNoteID.map(remap)
+        selectedNoteIDs = Set(selectedNoteIDs.map(remap))
+        categoryFilter = remap(categoryFilter)
+        openTabs = openTabs.map(remap)
+        func remappedList(_ ids: [String]) -> [String] {
+            var seen = Set<String>()
+            return ids.map(remap).filter { seen.insert($0).inserted }
+        }
+        closedTabs = remappedList(closedTabs)
+        favoriteNoteIDs = remappedList(favoriteNoteIDs)
+        recentNoteIDs = remappedList(recentNoteIDs)
+        persistNavigationLists()
+        persistTabs()
+        var seen = Set<String>()
+        let order = manualOrder.map(remap).filter { seen.insert($0).inserted }
+        if order != manualOrder { manualOrder = order; persistManualOrder() }
+        index = index.compactMap { item in
+            let id = remap(item.id)
+            if id == item.id { return id == newID ? nil : item }
+            fullTextCache[id] = fullTextCache.removeValue(forKey: item.id)
+            return NoteIndexItem(id: id, title: Workspace.title(for: noteURL(id)), preview: item.preview,
+                                 created: item.created, updated: item.updated,
+                                 category: (id as NSString).deletingLastPathComponent)
+        }
+    }
+
+    /// 重命名文件，同目录同名时保留原文件。
     @discardableResult
     func renameNote(_ id: String, to title: String) -> Bool {
+        guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !title.contains("/"), title != ".", title != ".." else { return false }
         let ext = noteURL(id).pathExtension
         let newName = ext.isEmpty ? title : title + "." + ext
         let dest = noteURL(id).deletingLastPathComponent().appendingPathComponent(newName)
@@ -1638,14 +1883,7 @@ final class NotesStore {
         } catch {
             return false
         }
-        if id == selectedNoteID {
-            loadedNoteID = Workspace.relativeID(dest, root: notesDir)
-            if let i = openTabs.firstIndex(of: id) {
-                openTabs[i] = Workspace.relativeID(dest, root: notesDir)
-            }
-            persistTabs()
-            currentTitle = title
-        }
+        remapFile(id, to: dest)
         reloadIndex()
         return true
     }
@@ -1659,7 +1897,7 @@ final class NotesStore {
     @discardableResult
     func deleteSelection() -> Int {
         var ids = Array(selectedNoteIDs)
-        if ids.isEmpty, let cur = selectedNoteID { ids = [cur] }
+        if ids.isEmpty, let cur = previewID ?? selectedNoteID { ids = [cur] }
 
         return deleteNotes(ids: ids)
     }
@@ -1668,53 +1906,86 @@ final class NotesStore {
     /// 删除集留档供"撤销"一键恢复
     @discardableResult
     func deleteNotes(ids: [String]) -> Int {
-        flush()
-        // 工作台语义：删除 = 移到系统废纸篓（可恢复）。
-        // 不做二次确认弹窗 —— 用户明确要求"不要提示框"，安全性靠废纸篓兜底。
+        guard flush() else { return 0 }
+        guard !ids.isEmpty else { return 0 }
         let before = filteredIndex
-        let deletedSet = Set(ids)
-        var count = 0
-        for id in ids {
+        let fm = FileManager.default
+        var deleted = Set<String>()
+        var recoverable: [DeletedPath] = []
+        for id in ids where !deleted.contains(id) && validRelativePath(id) {
+            let url = noteURL(id)
             do {
-                try FileManager.default.trashItem(at: noteURL(id), resultingItemURL: nil)
-                count += 1
+                var result: NSURL?
+                try fm.trashItem(at: url, resultingItemURL: &result)
+                deleted.insert(id)
+                if let result { recoverable.append(DeletedPath(original: url, trashed: result as URL)) }
             } catch {
-                showHint(_L("删除失败：\(noteURL(id).lastPathComponent)", "Failed to delete: \(noteURL(id).lastPathComponent)"))
+                showHint(_L("无法移入废纸篓：", "Cannot move to Trash: ") + url.lastPathComponent)
             }
         }
-        if selectedNoteID != nil, ids.contains(selectedNoteID ?? "") {
-            selectedNoteID = nil
+        guard !deleted.isEmpty else { return 0 }
+        lastDeleted = recoverable
+        if !lastDeleted.isEmpty { beginUndoToast() } else { showUndoToast = false }
+        func removed(_ id: String) -> Bool {
+            if deleted.contains(id) { return true }
+            var folder = (id as NSString).deletingLastPathComponent
+            while !folder.isEmpty && folder != "/" {
+                if deleted.contains(folder) { return true }
+                folder = (folder as NSString).deletingLastPathComponent
+            }
+            return false
+        }
+        let activeRemoved = loadedNoteID.map(removed) ?? false
+        let selectionRemoved = selectedNoteIDs.contains(where: removed)
+        selectedNoteIDs = selectedNoteIDs.filter { !removed($0) }
+        if activeRemoved {
             loadedNoteID = nil
+            selectedNoteID = nil
             workingText = ""
+            currentTitle = ""
+            lastSavedAt = nil
+            setConflictResolved(fingerprint: nil)
+            documentRevision &+= 1
         }
-        var removedAny = false
-        for id in ids {
-            if let i = openTabs.firstIndex(of: id) { openTabs.remove(at: i); removedAny = true }
-        }
-        if removedAny { persistTabs() }
-        // VSCode 游标：选中被删项位置的下一个文件；后一项也被删或无 → 无选中
-        if let idx = before.firstIndex(where: { deletedSet.contains($0.id) }) {
-            let next = before[min(idx + 1, before.count - 1)]
-            if !deletedSet.contains(next.id) {
-                selectedNoteIDs = [next.id]   // onChange → 打开下一篇
-            } else {
-                selectedNoteIDs = []
+        if let previewMedium {
+            switch previewMedium {
+            case .image(let url), .video(let url):
+                if removed(Workspace.relativeID(url, root: notesDir)) {
+                    self.previewMedium = nil
+                    currentTitle = loadedNoteID.map { Workspace.title(for: noteURL($0)) } ?? ""
+                }
             }
-        } else {
-            selectedNoteIDs = []
         }
-        // 删除后的索引更新走**增量**：直接把删掉的条目摘掉即可。
-        // 之前这里调 reloadIndex()（后台全工作台扫描 + 主线程应用），每删一个都全量重扫，
-        // 树上的删除按钮因此有明显延迟（用户反馈"删除特别慢"）。
-        index.removeAll { deletedSet.contains($0.id) }        // 摘掉即可，顺序不受影响
-        for id in deletedSet { fullTextCache.removeValue(forKey: id) }
-        return count
+        openTabs.removeAll(where: removed)
+        closedTabs.removeAll(where: removed)
+        favoriteNoteIDs.removeAll(where: removed)
+        recentNoteIDs.removeAll(where: removed)
+        persistNavigationLists()
+        persistTabs()
+        if (activeRemoved || selectionRemoved), selectedNoteIDs.isEmpty,
+           let first = before.firstIndex(where: { removed($0.id) }) {
+            let next = before[first...].first { !removed($0.id) } ?? before[..<first].last { !removed($0.id) }
+            if let next { selectedNoteIDs = [next.id] }
+        }
+        index.removeAll { removed($0.id) }
+        fullTextCache = fullTextCache.filter { !removed($0.key) }
+        reloadIndex()
+        return deleted.count
+    }
+
+    private func validRelativePath(_ path: String) -> Bool {
+        !path.split(separator: "/", omittingEmptySubsequences: false).contains { $0.isEmpty || $0 == "." || $0 == ".." }
+    }
+
+    private struct DeletedPath {
+        let original: URL
+        let trashed: URL
     }
 
     // MARK: - 删除撤销（浮动条）
 
     @ObservationIgnored
-    private var lastDeleted: [TrashItem] = []
+    private var lastDeleted: [DeletedPath] = []
     private(set) var showUndoToast = false
     @ObservationIgnored
     private var undoTimer: Task<Void, Never>?
@@ -1729,9 +2000,33 @@ final class NotesStore {
         }
     }
 
-    /// 撤销删除：恢复最近一次批量删除的全部文件（复用回收站恢复）
+    /// 仅恢复本应用最近一次删除的项目，不覆盖删除后新建的同名文件。
     func undoDelete() {
-        showHint(_L("回收站已停用：删除即物理删除，无法撤销", "Trash is disabled: deletions are permanent and cannot be undone"))
+        guard !lastDeleted.isEmpty else { return }
+        let fm = FileManager.default
+        var failed: [DeletedPath] = []
+        var renamed = false
+        for item in lastDeleted {
+            let dir = item.original.deletingLastPathComponent()
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                let name = Workspace.uniqueName(in: dir, fileName: item.original.lastPathComponent)
+                try fm.moveItem(at: item.trashed, to: dir.appendingPathComponent(name))
+                renamed = renamed || name != item.original.lastPathComponent
+            } catch { failed.append(item) }
+        }
+        lastDeleted = failed
+        undoTimer?.cancel()
+        showUndoToast = false
+        if !failed.isEmpty {
+            showHint(_L("部分项目未能恢复，请在系统废纸篓中查看", "Some items could not be restored. Check Trash."))
+        } else if renamed {
+            showHint(_L("已恢复，同名项目已自动编号", "Restored with unique names"))
+        } else {
+            showHint(_L("已恢复", "Restored"))
+        }
+        loadCategories()
+        reloadIndex()
     }
 
     // MARK: - 回收站（工作机制已按产品决策移除；签名保留，均为空转）
@@ -1742,10 +2037,6 @@ final class NotesStore {
         let noteID: String
         let title: String
         let deletedAt: Date
-    }
-
-    private func moveNoteToTrash(_ id: String) {
-        try? FileManager.default.removeItem(at: noteURL(id))
     }
 
     func listTrash() -> [TrashItem] { [] }
@@ -1762,24 +2053,28 @@ final class NotesStore {
     /// 搜索过滤：标题命中优先，其次正文命中（工作台语义：全文检索缓存 = 文件内容）
     var filteredIndex: [NoteIndexItem] {
         var items = index
-        if !categoryFilter.isEmpty && categoryFilter != "=none" {
+        if categoryFilter == "=none" {
+            items = items.filter { $0.category.isEmpty }
+        } else if !categoryFilter.isEmpty {
             items = items.filter { $0.category == categoryFilter }
         }
-        let q = searchQuery.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return items }
-        let words = q.split(separator: " ").map { String($0).lowercased() }
+        let words = searchQuery.lowercased().split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !words.isEmpty else { return items }
         var titleHits: [NoteIndexItem] = []
         var contentHits: [NoteIndexItem] = []
         for item in items {
-            let titleLower = item.title.lowercased()
-            let contentLower = String(data: fullTextCache[item.id] ?? Data(), encoding: .utf8)?.lowercased() ?? ""
-            let allContained = words.allSatisfy { titleLower.contains($0) || contentLower.contains($0) }
-            guard allContained else { continue }
-            if words.allSatisfy({ titleLower.contains($0) }) {
+            let title = item.title.lowercased()
+            if words.allSatisfy({ title.contains($0) }) {
                 titleHits.append(item)
-            } else {
-                contentHits.append(item)
+                continue
             }
+            let path = item.id.lowercased()
+            let remaining = words.filter { !path.contains($0) && !title.contains($0) }
+            if remaining.isEmpty { contentHits.append(item); continue }
+            let body = item.id == loadedNoteID ? workingText :
+                (fullTextCache[item.id].flatMap { String(data: $0, encoding: .utf8) } ?? item.preview)
+            let content = body.lowercased()
+            if remaining.allSatisfy({ content.contains($0) }) { contentHits.append(item) }
         }
         return titleHits + contentHits
     }
@@ -1863,8 +2158,8 @@ final class NotesStore {
     func moveSelection(_ delta: Int) {
         let items = filteredIndex
         guard !items.isEmpty else { return }
-        let cur = selectedNoteID
-        let idx = cur.flatMap { c in items.firstIndex(where: { $0.id == c }) } ?? 0
+        let cur = previewID ?? selectedNoteID
+        let idx = cur.flatMap { c in items.firstIndex(where: { $0.id == c }) } ?? (delta > 0 ? -1 : items.count)
         let next = min(max(0, idx + delta), items.count - 1)
         openNote(items[next].id)
     }
@@ -1876,7 +2171,7 @@ final class NotesStore {
     /// 新建文件夹 = 工作台真实目录（同名拒绝）
     func createCategory(_ name: String) -> Bool {
         let n = name.trimmingCharacters(in: .whitespaces)
-        guard !n.isEmpty else { return false }
+        guard validRelativePath(n) else { return false }
         let dir = notesDir.appendingPathComponent(n, isDirectory: true)
         guard !FileManager.default.fileExists(atPath: dir.path) else { return false }
         do {
@@ -1903,53 +2198,47 @@ final class NotesStore {
 
     /// 重命名文件夹 = 物理改名（同层同名拒绝；更新索引 id 前缀）
     func renameCategory(_ id: String, to name: String) -> Bool {
-        let n = name.trimmingCharacters(in: .whitespaces)
-        guard !n.isEmpty else { return false }
-        let src = notesDir.appendingPathComponent(id, isDirectory: true)
-        let dest = notesDir.appendingPathComponent(n, isDirectory: true)
-        guard FileManager.default.fileExists(atPath: src.path),
-              !FileManager.default.fileExists(atPath: dest.path) else { return false }
-        do {
-            try FileManager.default.moveItem(at: src, to: dest)
-        } catch { return false }
-        // 重映射 openTabs/selected（id 前缀替换）
-        let prefix = id + "/"
-        func remap(_ old: String) -> String {
-            old.hasPrefix(prefix) ? (n + "/" + old.dropFirst(prefix.count)) : old
-        }
-        openTabs = openTabs.map(remap)
-        persistTabs()
-        if let sel = selectedNoteID {
-            selectedNoteID = remap(sel)
-            if let loaded = loadedNoteID { loadedNoteID = remap(loaded) }
-        }
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard validRelativePath(id), validRelativePath(n), !n.contains("/") else { return false }
+        let src = noteURL(id)
+        let dest = src.deletingLastPathComponent().appendingPathComponent(n, isDirectory: true)
+        guard !FileManager.default.fileExists(atPath: dest.path) else { return false }
+        do { try FileManager.default.moveItem(at: src, to: dest) }
+        catch { return false }
+        remapFile(id, to: dest)
         reloadIndex()
         loadCategories()
         return true
     }
 
-    /// 删除文件夹：内容（文件/子目录）移到工作台根，随后删除空目录（与旧行为一致，避免误删数据）
+    /// 保留内容移到根目录。rmdir 只允许删除空目录，即使并发写入也不会递归误删。
     func deleteCategory(_ id: String) {
-        let dir = notesDir.appendingPathComponent(id, isDirectory: true)
-        if let contents = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-            for u in contents {
-                try? FileManager.default.moveItem(at: u, to: notesDir.appendingPathComponent(u.lastPathComponent))
+        guard validRelativePath(id), flush() else { return }
+        let dir = noteURL(id)
+        guard (try? dir.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == false else { return }
+        let fm = FileManager.default
+        defer { reloadIndex(); loadCategories() }
+        do {
+            let children = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            var renamed = false
+            for child in children {
+                let name = Workspace.uniqueName(in: notesDir, fileName: child.lastPathComponent)
+                let dest = notesDir.appendingPathComponent(name)
+                try fm.moveItem(at: child, to: dest)
+                remapFile(id + "/" + child.lastPathComponent, to: dest)
+                renamed = renamed || name != child.lastPathComponent
             }
+            guard Darwin.rmdir(dir.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            if categoryFilter == id { categoryFilter = "" }
+            if renamed { showHint(_L("已移到根目录，同名项目已自动编号", "Moved to root with unique names")) }
+        } catch {
+            showHint(_L("移动未完成，未移动的内容仍在原目录", "Move incomplete. Remaining items are in the original folder."))
         }
-        try? FileManager.default.removeItem(at: dir)
-        if categoryFilter == id { categoryFilter = "" }
-        reloadIndex()
-        loadCategories()
     }
 
-    /// 删除文件夹（连同其中的文件）—— 整个文件夹移进系统废纸篓，可恢复；
-    /// 不弹任何确认框（用户要求"不要提示框"）。
     func deleteCategoryWithContents(_ id: String) {
-        flush()
-        let dir = notesDir.appendingPathComponent(id, isDirectory: true)
-        try? FileManager.default.trashItem(at: dir, resultingItemURL: nil)
-        if categoryFilter == id { categoryFilter = "" }
-        reloadIndex()
+        guard deleteNotes(ids: [id]) == 1 else { return }
+        if categoryFilter == id || categoryFilter.hasPrefix(id + "/") { categoryFilter = "" }
         loadCategories()
     }
 
@@ -1959,27 +2248,29 @@ final class NotesStore {
     }
 
     /// 移动文件到指定目录（物理移动；id 重映射）
+    @discardableResult
     func assignCategory(_ noteID: String, _ catID: String) -> Bool {
-        let src = noteURL(noteID)
-        guard FileManager.default.fileExists(atPath: src.path) else { return false }
-        let dir = catID.isEmpty ? notesDir : notesDir.appendingPathComponent(catID, isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let name = Workspace.uniqueName(in: dir, fileName: src.lastPathComponent)
-        let dest = dir.appendingPathComponent(name)
+        moveFile(noteID, into: catID) != nil
+    }
+
+    private func moveFile(_ id: String, into folder: String) -> String? {
+        guard validRelativePath(id), folder.isEmpty || validRelativePath(folder) else { return nil }
+        let src = noteURL(id)
+        guard FileManager.default.fileExists(atPath: src.path) else { return nil }
+        if (id as NSString).deletingLastPathComponent == folder { return id }
+        let dir = folder.isEmpty ? notesDir : noteURL(folder)
         do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let name = Workspace.uniqueName(in: dir, fileName: src.lastPathComponent)
+            let dest = dir.appendingPathComponent(name)
             try FileManager.default.moveItem(at: src, to: dest)
+            remapFile(id, to: dest)
+            reloadIndex()
+            return Workspace.relativeID(dest, root: notesDir)
         } catch {
-            return false
+            showHint(_L("移动失败：", "Move failed: ") + error.localizedDescription)
+            return nil
         }
-        let newID = Workspace.relativeID(dest, root: notesDir)
-        if noteID == selectedNoteID {
-            loadedNoteID = newID
-            if let i = openTabs.firstIndex(of: noteID) { openTabs[i] = newID }
-            persistTabs()
-        }
-        setConflictResolved(fingerprint: currentFileFingerprint(newID))
-        reloadIndex()
-        return true
     }
 
     // MARK: - 外部修改冲突保护（C-04）
@@ -2009,11 +2300,11 @@ final class NotesStore {
         guard let disk = diskFingerprint,
               let known = loadedExternalFingerprint,
               known != disk else { return }
-        loadedExternalFingerprint = disk
         // 自己这份没有未保存改动 → 直接静默载入磁盘版本。
         // 否则「外部工具/另一处写了一下文件」会把编辑器永久卡在冲突态（自动保存停摆）。
         if !dirty {
-            if let note = ioQueue.sync(execute: { readNote(id) }) {
+            if let (note, fingerprint) = ioQueue.sync(execute: { readNoteWithFingerprint(id) }) {
+                loadedExternalFingerprint = fingerprint
                 workingText = note.content
                 currentTitle = Workspace.title(for: noteURL(id))
                 documentRevision &+= 1
@@ -2036,27 +2327,29 @@ final class NotesStore {
         }
         switch choice {
         case .reload:
-            // 我的当前内容先进快照，再载入外部版本
-            snapshotWorkingVersion(id)
-            if let note = ioQueue.sync(execute: { readNote(id) }) {
-                workingText = note.content
-                currentTitle = note.title
-                documentRevision += 1
+            guard let (note, fingerprint) = ioQueue.sync(execute: { readNoteWithFingerprint(id) }) else {
+                showHint(_L("无法读取外部版本，已保留当前编辑", "Cannot read the external version. Edits kept."))
+                return
             }
+            do {
+                if dirty { try ioQueue.sync { try snapshotNote(id, draft: workingText) } }
+            } catch {
+                showHint(_L("无法备份草稿，已取消重新载入", "Draft backup failed. Reload cancelled."))
+                return
+            }
+            autosaveTask?.cancel()
+            workingText = note.content
+            currentTitle = note.title
+            documentRevision &+= 1
             dirty = false
-            setConflictResolved(fingerprint: currentFileFingerprint(id))
+            saveError = nil
+            setConflictResolved(fingerprint: fingerprint)
             reloadIndex()
         case .keepMine:
             // 外部版本先进快照，我的内容写盘（外部内容在版本中可找回）
-            ioQueue.sync { snapshotNote(id) }
-            let title = currentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-            ioQueue.sync {
-                var note = readNote(id) ?? Note(id: id, title: title)
-                note.title = title
-                note.content = workingText
-                note.updated = Self.isoNow()
-                writeNote(note)
-            }
+            guard writeText(workingText, to: id) else { return }
+            autosaveTask?.cancel()
+            saveError = nil
             dirty = false
             lastSavedAt = Date()
             setConflictResolved(fingerprint: currentFileFingerprint(id))
@@ -2078,21 +2371,6 @@ final class NotesStore {
         loadedExternalFingerprint = fingerprint
         externalConflict = false
         conflictHandled = false
-    }
-
-    /// 把编辑器内存中的内容写成一份快照（冲突「重新载入」前，保住用户改动）
-    private func snapshotWorkingVersion(_ id: String) {
-        // 内存工作文本 → .md 快照（工作台语义：未保存内容只在编辑器里）
-        let safeID = id.replacingOccurrences(of: "/", with: "__")
-        let verDir = notesDir.appendingPathComponent(".versions/\(safeID)", isDirectory: true)
-        ioQueue.sync {
-            try? FileManager.default.createDirectory(at: verDir, withIntermediateDirectories: true)
-            let ts = String(Int(Date().timeIntervalSince1970 * 1000))
-            let dest = verDir.appendingPathComponent(ts + ".md")
-            try? FileManager.default.removeItem(at: dest)
-            try? workingText.write(to: dest, atomically: true, encoding: .utf8)
-            pruneVersions(verDir)
-        }
     }
 
     /// AI 文件代理：写入后同步（打开中的文件 → 即时上屏；否则刷新索引）
@@ -2140,25 +2418,24 @@ final class NotesStore {
     func versionNote(_ noteID: String, _ ts: String) -> Note? {
         let safeID = noteID.replacingOccurrences(of: "/", with: "__")
         let url = notesDir.appendingPathComponent(".versions/\(safeID)/\(ts).md")
-        guard let content = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        guard let content = TextDecoding.string(contentsOf: url) else { return nil }
         return Note(id: noteID, title: Workspace.title(for: noteURL(noteID)), content: content)
     }
 
-    func restoreVersion(_ noteID: String, _ ts: String) {
-        guard let v = versionNote(noteID, ts) else { return }
-        flush()
-        ioQueue.sync {
-            try? FileManager.default.createDirectory(at: noteURL(noteID).deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? v.content.write(to: noteURL(noteID), atomically: true, encoding: .utf8)
-        }
-        reloadIndex()
-        if selectedNoteID == noteID {
+    @discardableResult
+    func restoreVersion(_ noteID: String, _ ts: String) -> Bool {
+        guard let v = versionNote(noteID, ts), flush(), writeText(v.content, to: noteID) else { return false }
+        if loadedNoteID == noteID {
             workingText = v.content
             currentTitle = v.title
             dirty = false
-            documentRevision += 1
-            setConflictResolved(fingerprint: currentFileFingerprint(noteID))
+            saveError = nil
+            lastSavedAt = Date()
+            documentRevision &+= 1
+            setConflictResolved(fingerprint: Self.md5hex(Data(v.content.utf8)))
         }
+        reloadIndex()
+        return true
     }
 
     // MARK: - 预览图片内联
@@ -2174,6 +2451,11 @@ final class NotesStore {
     private var imageInlineCache: [String: (mtime: Date?, dataURL: String)] = [:]
     @ObservationIgnored
     private var imageLRUOrder: [String] = []
+    /// 巨幅旧素材的派生裁剪在后台完成；避免主线程首次预览时解码 9999×9999 原图。
+    @ObservationIgnored
+    private var pendingLocalImagePreparation: Set<String> = []
+    @ObservationIgnored
+    private var checkedLocalImagePreparation: Set<String> = []
 
     func inlinePreviewImages(_ md: String) -> String {
         guard let re = ImgInline.re, md.contains("](") else { return md }
@@ -2193,8 +2475,23 @@ final class NotesStore {
 
     /// 本地图片 → dataURL（mtime 缓存 + 重采样 + LRU 24）
     func cachedDataURL(for src: String) -> String? {
-        guard let url = resolvedImageURL(for: src) else { return nil }
-        let mtime = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        cachedDataURL(for: src, allowAsyncPreparation: true)
+    }
+
+    private func cachedDataURL(for src: String, allowAsyncPreparation: Bool) -> String? {
+        guard let sourceURL = resolvedImageURL(for: src) else { return nil }
+        let preparedURL = ImageContentCropper.preparedURLIfCached(for: sourceURL)
+        if preparedURL == nil, ImageContentCropper.mightNeedPreparation(for: sourceURL) {
+            let preparationKey = localImagePreparationKey(for: sourceURL)
+            if !checkedLocalImagePreparation.contains(preparationKey) {
+                if allowAsyncPreparation {
+                    scheduleLocalImagePreparation(for: src, sourceURL: sourceURL, key: preparationKey)
+                    return nil
+                }
+            }
+        }
+        let url = preparedURL ?? sourceURL
+        let mtime = try? sourceURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         if let hit = imageInlineCache[src], hit.mtime == mtime { return hit.dataURL }
         if mtime == nil && !FileManager.default.fileExists(atPath: url.path) { return nil }
         guard let data = try? Data(contentsOf: url), data.count < maxInlineSize,
@@ -2207,6 +2504,28 @@ final class NotesStore {
         imageLRUOrder.append(src)
         while imageLRUOrder.count > 24 { imageInlineCache.removeValue(forKey: imageLRUOrder.removeFirst()) }
         return dataURL
+    }
+
+    private func localImagePreparationKey(for url: URL) -> String {
+        let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey])
+            .contentModificationDate?.timeIntervalSince1970) ?? 0
+        return "\(url.path)|\(mtime)"
+    }
+
+    private func scheduleLocalImagePreparation(for src: String, sourceURL: URL, key: String) {
+        guard pendingLocalImagePreparation.insert(key).inserted else { return }
+        Task { [weak self] in
+            _ = await ImageContentCropper.preparedURL(for: sourceURL)
+            guard let self else { return }
+            self.pendingLocalImagePreparation.remove(key)
+            self.checkedLocalImagePreparation.insert(key)
+            self.imageInlineCache.removeValue(forKey: src)
+            self.preparedMD = nil
+            guard let dataURL = self.cachedDataURL(for: src, allowAsyncPreparation: false),
+                  self.imageRegistry[src] != dataURL else { return }
+            self.imageRegistry[src] = dataURL
+            self.imageRegistryVersion += 1
+        }
     }
 
     /// 解析 Markdown 图片引用：
@@ -2578,15 +2897,10 @@ final class NotesStore {
     private var hintTask: Task<Void, Never>?
 
     func showHint(_ text: String) {
-        // 用户要求：不要再弹任何提示条 / 提示框。
-        // 保留调用点（各功能仍在正常工作），只是不再往界面上抛 toast；需要排查时看控制台。
-        #if DEBUG
-        print("hint: \(text)")
-        #endif
+        showStatus(text)
     }
 
-    /// 仅用于"用户主动触发"的一次性反馈（手动更新等）：与旧版轻提示同机制，3.5 秒自动消失。
-    /// 常规流程仍然不弹任何东西（showHint 保持空操作）。
+    /// 非模态反馈，点击消息或等待 3.5 秒关闭。
     func showStatus(_ text: String) {
         hintMessage = text
         hintToken += 1
@@ -2619,6 +2933,7 @@ final class NotesStore {
     /// 选择插件主题：与晨曦/夜航者共用同一全局外观链路。
     func setPluginTheme(_ id: String) {
         PluginManager.shared.setTheme(id)
+        lastSyncedPluginThemeID = PluginManager.shared.enabledTheme()?.id
         registerActiveThemeFonts()
         loadThemeFonts()
     }
@@ -2657,11 +2972,32 @@ final class NotesStore {
             showHint(_L("工作台目录不存在：\(path)", "Workspace directory does not exist: \(path)"))
             return
         }
-        notesDir = URL(fileURLWithPath: path, isDirectory: true)
+        guard path != notesDir.path, flush() else { return }
+        undoTimer?.cancel()
+        showUndoToast = false
+        lastDeleted = []
+        persistTabs()
         loadedNoteID = nil
         selectedNoteID = nil
+        selectedNoteIDs = []
+        openTabs = []
+        previewMedium = nil
         workingText = ""
         currentTitle = ""
+        searchQuery = ""
+        categoryFilter = ""
+        lastSavedAt = nil
+        saveError = nil
+        index = []
+        fullTextCache = [:]
+        scanMeta = [:]
+        documentRevision &+= 1
+        pendingFill = nil
+        notesDir = URL(fileURLWithPath: path, isDirectory: true)
+        PluginManager.shared.scan(workspaceDir: notesDir)
+        restoreNavigationLists()
+        restoreTabs()
+        loadCategories()
         showHint(_L("已切换工作台", "Workspace switched"))
     }
 
@@ -2718,8 +3054,7 @@ final class NotesStore {
         panel.message = _L("选择文件目录（可以直接选 start 项目的 notes 目录）", "Choose a folder for your files (you can directly select the notes directory of the start project)")
         panel.directoryURL = notesDir
         if panel.runModal() == .OK, let url = panel.url {
-            notesDir = url
-            loadCategories()
+            switchWorkspace(url.path)
         }
     }
 
@@ -2757,5 +3092,74 @@ final class NotesStore {
         src.setCancelHandler { close(fd) }
         src.resume()
         watchSource = src
+    }
+}
+
+extension NotesStore {
+    private var boardsFile: URL { notesDir.appendingPathComponent(".inspiration-boards.json") }
+
+    func captureExcerpt(_ selection: NSRange, body: String) {
+        guard let noteID = loadedNoteID, body == workingText,
+              let excerpt = BoardExcerpt(noteID: noteID, body: body, selection: selection) else {
+            showHint(_L("请先选中一段正文", "Select text to capture"))
+            return
+        }
+        do {
+            var value = try BoardCollection.load(boardsFile)
+            let i = value.index
+            let name = value.boards[i].name
+            if value.boards[i].cards.contains(where: { $0.excerpt == excerpt }) {
+                showHint(_L("这段摘录已在「\(name)」", "Already in “\(name)”"))
+                return
+            }
+            var card = InspirationBoard.Card.text()
+            card.excerpt = excerpt
+            value.boards[i].cards.append(card)
+            try JSONEncoder().encode(value).write(to: boardsFile, options: .atomic)
+            showHint(_L("已摘录到「\(name)」", "Captured in “\(name)”"))
+        } catch {
+            showHint(_L("摘录保存失败，原笔记未改动", "Could not save excerpt. Note unchanged."))
+        }
+    }
+
+    private func remapBoardExcerpts(_ remap: (String) -> String) {
+        guard FileManager.default.fileExists(atPath: boardsFile.path) else { return }
+        do {
+            var value = try BoardCollection.load(boardsFile)
+            var changed = false
+            for i in value.boards.indices {
+                for j in value.boards[i].cards.indices {
+                    guard let old = value.boards[i].cards[j].excerpt?.noteID else { continue }
+                    let next = remap(old)
+                    if next != old {
+                        value.boards[i].cards[j].excerpt?.noteID = next
+                        changed = true
+                    }
+                }
+            }
+            if changed { try JSONEncoder().encode(value).write(to: boardsFile, options: .atomic) }
+        } catch { showHint(_L("灵感板中的摘录路径未更新", "Could not update excerpt paths")) }
+    }
+
+    func returnToExcerpt(_ excerpt: BoardExcerpt) -> Bool {
+        let id = excerpt.noteID
+        let url = noteURL(id)
+        let root = notesDir.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        guard validRelativePath(id), Workspace.isEditorText(url.pathExtension),
+              AssetSyntax.kind(forExt: url.pathExtension) != .image,
+              url.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(root),
+              FileManager.default.fileExists(atPath: url.path) else { return false }
+        openNote(id)
+        guard loadedNoteID == id, previewMedium == nil else { return false }
+        excerptJump = nil
+        switch excerpt.locate(in: workingText) {
+        case .found(let range):
+            excerptJump = ExcerptJump(noteID: id, range: range, revision: documentRevision)
+        case .ambiguous:
+            showHint(_L("有多处相同文字，已打开笔记，未自动定位", "Multiple matches. Opened note without selecting text."))
+        case .missing:
+            showHint(_L("原文已变化，灵感板仍保留摘录", "Text changed. The board retains your excerpt."))
+        }
+        return true
     }
 }

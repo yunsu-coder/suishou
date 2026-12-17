@@ -70,7 +70,7 @@ open build/随手.app
 | --- | --- |
 | `⌘N` | New note |
 | `⌘S` | Save now |
-| `⌘⌫` | Delete selected note (undoable) |
+| `⌥⌘⌫` | Move selected files to Trash |
 | `⌘1/2/3` | Editor only / Split / Preview only |
 | `⌘⇧I` | Import files; `⌘⇧O` switch workspace |
 | `⌥⌘↑/↓` | Previous / next note |

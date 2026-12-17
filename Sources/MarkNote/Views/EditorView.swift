@@ -12,23 +12,21 @@ enum EditorMode: String, CaseIterable {
 struct EditorView: View {
     @Environment(NotesStore.self) private var store
     @Binding var showVersions: Bool
+    @State private var positions = EditorPositions()
     @State private var textViewRef: NSTextView?
+    @AppStorage("followPreviewSection") private var followSection = false
     @State private var currentLine = 1
     @State private var currentColumn = 0
     @State private var zoomImage: ZoomTarget?
-    // VS Code 式查找/替换（⌘F / ⇧⌘F）
-    @State private var showFind = false
-    @State private var findQuery = ""
-    @State private var findReplace = ""
-    @State private var showFindReplace = false
-    @State private var findCount = 0
-    @State private var findCurrent = 0
-    @FocusState private var findFocused: Bool
+    @State private var outlineVisible = false
+    @State private var outlineFilter = ""
+    @State private var pendingFind: Bool?
     @AppStorage("editorMode") private var mode = EditorMode.split.rawValue
     /// 代码文件单独一份视图偏好：写代码不需要预览，默认「仅编辑」（Markdown/散文沿用 mode）
     @AppStorage("editorModeCode") private var codeMode = EditorMode.editor.rawValue
     /// 阅读专注态（ContentView 注入）：隐藏 tab 栏/状态栏，只留预览
     var readerFocus: Bool = false
+    var workspaceTools: [PluginView] = []
 
     /// 代码文件判定：Markdown 与纯文本（txt/log/rst）算散文，其余可编辑文本都算代码
     static func isCodeNote(_ id: String?) -> Bool {
@@ -43,7 +41,7 @@ struct EditorView: View {
 
     /// 实际生效的视图模式：阅读专注态下强制「仅预览」（不改用户偏好，退出即还原）
     private var effectiveMode: EditorMode {
-        readerFocus ? .preview : (EditorMode(rawValue: modeRaw) ?? (isCodeNote ? .editor : .split))
+        (readerFocus || store.previewMedium != nil) ? .preview : (EditorMode(rawValue: modeRaw) ?? (isCodeNote ? .editor : .split))
     }
     // 字体/字号/缩放直接用 @AppStorage（与设置窗口同键）：UserDefaults 变更即时触发本视图重渲
     // （store.editorFontSize 这类经 store 计算的属性不追踪 UserDefaults —— 设置窗口改完主窗口不动）
@@ -72,18 +70,18 @@ struct EditorView: View {
 
     /// 终端视图插件是否就位（未启用时 ⌘J 与面板都不出现）
     private var hasTerminalView: Bool {
-        PluginManager.shared.allViews().contains { $0.type == .terminal }
+        workspaceTools.contains { $0.type == .terminal }
     }
 
     /// 素材面板（上方）：插件就位且开着时才占地方
     private var hasAssetView: Bool {
-        PluginManager.shared.allViews().contains { $0.type == .assetGrid }
+        workspaceTools.contains { $0.type == .assetGrid }
     }
 
     /// 素材面板（高度可拖）；拖动草稿收在 AssetTopPanel 内，逐帧不重渲编辑器 / 预览
     @ViewBuilder
     private var assetTopPanel: some View {
-        if let spec = PluginManager.shared.allViews().first(where: { $0.type == .assetGrid }) {
+        if let spec = workspaceTools.first(where: { $0.type == .assetGrid }) {
             AssetTopPanel(spec: spec)
                 .environment(store)
         }
@@ -166,30 +164,55 @@ struct EditorView: View {
                     TerminalPanel { terminalOpen = false }
                         .transition(AppMotion.panelTransition(reduceMotion, edge: .bottom))
                 }
-                if !readerFocus { statusBar }
+                if !readerFocus && store.previewMedium == nil { statusBar }
             }
             .animation(AppMotion.panel(reduceMotion), value: terminalOpen)
             .animation(AppMotion.panel(reduceMotion), value: assetPanelOpen)
             // 动画② 触发点（笔记切换 6pt + fade 0.12s）：整块内容随 loadedNoteID 换档（防卡：轻量） 
             .id("doc-\(store.loadedNoteID ?? "none")")
-            .compositingGroup()
-            .transition(AppMotion.contentTransition(reduceMotion))
-            .animation(AppMotion.content(reduceMotion), value: store.loadedNoteID)
+
             // 「插入」菜单 → 光标处插入 Markdown 语法
             .onReceive(NotificationCenter.default.publisher(for: .insertMarkdown)) { note in
                 if let kind = note.object as? InsertKind {
                     insertMarkdown(kind)
                 }
             }
-            // ⌘F / ⇧⌘F 查找替换（VS Code 浮条）
             .onReceive(NotificationCenter.default.publisher(for: .findReplaceRequested)) { note in
-                showFind = true
-                showFindReplace = (note.object as? String) == "replace"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { findFocused = true }
+                guard store.previewMedium == nil else { return }
+                let replacing = note.object as? String == "replace"
+                if effectiveMode == .preview {
+                    pendingFind = replacing
+                    if readerFocus { NotificationCenter.default.post(name: .readerFocusToggle, object: nil) }
+                    if modeRaw == EditorMode.preview.rawValue {
+                        if isCodeNote { codeMode = EditorMode.split.rawValue }
+                        else { mode = EditorMode.split.rawValue }
+                    }
+                } else {
+                    (textViewRef as? MarkdownTextView)?.showFindBar(replacing: replacing)
+                }
             }
-            // 编辑器内 ⌘⌫/⌘⌦ → 删除选中文件（进回收站）
-            .onReceive(NotificationCenter.default.publisher(for: .deleteNoteRequested)) { _ in
-                _ = store.deleteSelection()
+            .onChange(of: store.excerptJump?.id, initial: true) { _, _ in
+                guard let jump = store.excerptJump else { return }
+                if readerFocus { NotificationCenter.default.post(name: .readerFocusToggle, object: nil) }
+                if modeRaw == EditorMode.preview.rawValue {
+                    if isCodeNote { codeMode = EditorMode.split.rawValue }
+                    else { mode = EditorMode.split.rawValue }
+                }
+                DispatchQueue.main.async { revealExcerpt(jump) }
+            }
+            .onChange(of: textViewRef) { _, view in
+                guard let editor = view as? MarkdownTextView else { return }
+                if let jump = store.excerptJump {
+                    DispatchQueue.main.async { revealExcerpt(jump) }
+                    return
+                }
+                if let id = store.loadedNoteID, editor.string == store.workingText,
+                   let plan = store.consumePendingFill(for: id) {
+                    editor.startFill(plan)
+                }
+                guard let replacing = pendingFind else { return }
+                pendingFind = nil
+                editor.showFindBar(replacing: replacing)
             }
             // 命令面板转发：附件面板 / 版本历史
             .onReceive(NotificationCenter.default.publisher(for: .requestVersions)) { _ in
@@ -212,25 +235,15 @@ struct EditorView: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .insertTextAtCursor)) { note in
-                guard let text = note.object as? String, let tv = textViewRef else { return }
+                guard let text = note.object as? String, let tv = textViewRef, tv.window != nil,
+                      effectiveMode != .preview, store.previewMedium == nil,
+                      let id = store.loadedNoteID, (tv as? MarkdownTextView)?.fileURL == store.noteURL(id) else { return }
                 let sel = tv.selectedRange()
-                // 块级素材引用（视频/音频/附件卡）独占整行，避免与相邻内容挤在一行
-                tv.insertText(MarkdownTextView.blockAligned(text, in: tv.string, at: sel.location),
-                             replacementRange: sel)
+                let ownLine = note.userInfo?["forceOwnLine"] as? Bool ?? false
+                let insertion = MarkdownTextView.blockAligned(text, in: tv.string, at: sel.location,
+                                                              replacingLength: sel.length, forceOwnLine: ownLine)
+                tv.insertText(insertion, replacementRange: sel)
                 tv.window?.makeFirstResponder(tv)
-            }
-            // 仅"真正装载了文件"才聚焦编辑器（双击打开后；单击多选时焦点留在列表 → ⇧/⌘ 可用）
-            .onChange(of: store.loadedNoteID) { _, newID in
-                guard let newID else { return }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    if store.loadedNoteID == newID {
-                        textViewRef?.window?.makeFirstResponder(textViewRef)
-                        // 从模板新建的笔记：装好后直接进「填空模式」（Tab 在字段间跳）
-                        if let plan = store.consumePendingFill(for: newID) {
-                            (textViewRef as? MarkdownTextView)?.startFill(plan)
-                        }
-                    }
-                }
             }
             // C-04：外部修改冲突 —— 三选处理（不可点击遮罩关闭，避免误判）
             .sheet(isPresented: Binding(
@@ -293,28 +306,70 @@ struct EditorView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            // 侧栏显隐按钮（最左侧；⌘B 等效）
-            Button {
-                NotificationCenter.default.post(name: .toggleSidebarRequested, object: nil)
-            } label: {
-                ThemeIcon(name: "sidebar.left", fallback: "sidebar.left", size: 14)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(.plain)
-            .help(_LL("显示 / 隐藏资源管理器（⌘B）", "Show / Hide Explorer (⌘B)"))
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    ForEach(store.openTabs, id: \.self) { id in
-                        tabItem(id)
-                            .transition(AppMotion.itemTransition(reduceMotion))
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(store.openTabs, id: \.self) { id in
+                            tabItem(id)
+                                .transition(AppMotion.itemTransition(reduceMotion))
+                        }
                     }
+                    .padding(.vertical, 2)
+                    .animation(AppMotion.item(reduceMotion), value: store.openTabs)
                 }
-                .padding(.vertical, 2)
-                .animation(AppMotion.item(reduceMotion), value: store.openTabs)
+                .scrollClipDisabled()
+                .onChange(of: store.loadedNoteID, initial: true) { _, id in
+                    if let id { proxy.scrollTo(id) }
+                }
             }
-            .scrollClipDisabled()
-            if canRunLoadedFile {
+            if store.openTabs.count > 1 {
+                Menu {
+                    ForEach(store.openTabs, id: \.self) { id in
+                        Button {
+                            store.openNote(id)
+                        } label: {
+                            if store.loadedNoteID == id, store.previewMedium == nil {
+                                Label(id, systemImage: "checkmark")
+                            } else {
+                                Text(id)
+                            }
+                        }
+                    }
+                    if !store.closedTabs.isEmpty {
+                        Divider()
+                        Button(_L("重新打开关闭的标签页", "Reopen Closed Tab")) { store.reopenClosedTab() }
+                    }
+                } label: {
+                    Image(systemName: "rectangle.on.rectangle").frame(width: 25, height: 25)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help(_L("所有打开的标签页", "All Open Tabs"))
+            }
+            if store.loadedNoteID != nil, store.previewMedium == nil, renderMode == "md",
+               effectiveMode != .preview {
+                writingTools
+            }
+            if effectiveMode == .split && renderMode == "md" && store.previewMedium == nil {
+                Button { followSection.toggle() } label: {
+                    Image(systemName: followSection ? "link.circle.fill" : "link.circle")
+                        .foregroundStyle(followSection ? appAppearance.accent : Color.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .help(followSection ? _L("关闭预览跟随章节", "Stop following sections") : _L("预览跟随光标所在章节", "Follow the current section in preview"))
+            }
+            if let media = store.previewID {
+                HStack(spacing: 6) {
+                    Text((media as NSString).lastPathComponent)
+                        .lineLimit(1).truncationMode(.middle).font(.callout)
+                    Button { store.closeCurrentTab() } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain)
+                        .help(_L("关闭媒体预览 (⌘W)", "Close media preview (⌘W)"))
+                }
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(appAppearance.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+            } else if canRunLoadedFile {
                 Spacer(minLength: 8)
                 Button {
                     runCurrentFileFromToolbar()
@@ -331,8 +386,7 @@ struct EditorView: View {
             }
         }
         .padding(.horizontal, 10)
-        .padding(.top, 26)
-        .padding(.bottom, 4)
+        .padding(.vertical, 5)
         .background(.bar)
         .background {
             if let surface = appAppearance.surface {
@@ -342,13 +396,123 @@ struct EditorView: View {
         .overlay(alignment: .bottom) { Divider() }
     }
 
+    private var writingTools: some View {
+        HStack(spacing: 10) {
+            Button {
+                outlineFilter = ""
+                outlineVisible.toggle()
+            } label: {
+                Image(systemName: "list.bullet.indent").frame(width: 25, height: 25)
+            }
+            .buttonStyle(.plain)
+            .help(_L("笔记大纲", "Note Outline"))
+            .popover(isPresented: $outlineVisible, arrowEdge: .bottom) { outlinePanel }
+
+            Menu {
+                Button(_L("加粗", "Bold")) { wrapSelection(with: "**", placeholder: _L("重点", "Bold text")) }
+                Button(_L("斜体", "Italic")) { wrapSelection(with: "*", placeholder: _L("强调", "Emphasis")) }
+                Divider()
+                ForEach(InsertKind.allCases, id: \.self) { kind in
+                    Button(kind.title) { insertMarkdown(kind) }
+                }
+            } label: {
+                Image(systemName: "text.badge.plus")
+                    .frame(width: 22, height: 25)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help(_L("格式与插入", "Format and Insert"))
+        }
+        .foregroundStyle(.secondary)
+    }
+
+    private var outlinePanel: some View {
+        let entries = MarkdownOutlineEntry.entries(in: store.workingText)
+        let query = outlineFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = entries.filter { query.isEmpty || $0.title.localizedStandardContains(query) }
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(_L("笔记大纲", "Note Outline")).font(.headline)
+            TextField(_L("筛选标题", "Filter Headings"), text: $outlineFilter)
+                .textFieldStyle(.roundedBorder)
+            if visible.isEmpty {
+                Text(entries.isEmpty ? _L("添加 Markdown 标题后即可跳转章节", "Add Markdown headings to navigate sections")
+                     : _L("没有匹配的标题", "No matching headings"))
+                    .foregroundStyle(.secondary).padding(.vertical, 8)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(visible) { heading in
+                            Button {
+                                outlineVisible = false
+                                jumpToHeading(heading)
+                            } label: {
+                                Text(heading.title)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.leading, CGFloat(heading.level - 1) * 12)
+                                    .padding(.vertical, 5)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(height: min(280, CGFloat(visible.count) * 29))
+            }
+        }
+        .padding(14)
+        .frame(width: 285)
+    }
+
+    private func revealExcerpt(_ jump: NotesStore.ExcerptJump) {
+        guard store.excerptJump?.id == jump.id else { return }
+        guard store.loadedNoteID == jump.noteID, store.documentRevision == jump.revision else {
+            store.excerptJump = nil
+            return
+        }
+        guard let editor = textViewRef, let window = editor.window, !editor.hasMarkedText(),
+              editor.string == store.workingText, NSMaxRange(jump.range) <= editor.string.utf16.count else { return }
+        store.excerptJump = nil
+        window.makeFirstResponder(editor)
+        editor.setSelectedRange(jump.range)
+        editor.scrollRangeToVisible(jump.range)
+        editor.showFindIndicator(for: jump.range)
+    }
+
+    private func jumpToHeading(_ heading: MarkdownOutlineEntry) {
+        guard let editor = textViewRef, editor.string == store.workingText,
+              NSMaxRange(heading.range) <= editor.string.utf16.count else { return }
+        editor.setSelectedRange(NSRange(location: heading.range.location, length: 0))
+        editor.scrollRangeToVisible(heading.range)
+        DispatchQueue.main.async { [weak editor] in
+            guard let editor else { return }
+            editor.window?.makeFirstResponder(editor)
+        }
+    }
+
+    private func wrapSelection(with delimiter: String, placeholder: String) {
+        guard let editor = textViewRef, let window = editor.window,
+              editor.string == store.workingText, !editor.hasMarkedText() else { return }
+        let range = editor.selectedRange()
+        let selected = (editor.string as NSString).substring(with: range)
+        let body = selected.isEmpty ? placeholder : selected
+        window.makeFirstResponder(editor)
+        editor.insertText(delimiter + body + delimiter, replacementRange: range)
+        editor.setSelectedRange(NSRange(location: range.location + delimiter.utf16.count,
+                                        length: body.utf16.count))
+    }
+
     /// 单个 Tab：标题按钮（点击切换）+ 关闭按钮；当前 Tab 高亮
     private func tabItem(_ id: String) -> some View {
-        let active = store.loadedNoteID == id
+        let active = store.previewMedium == nil && store.loadedNoteID == id
         let ext = (id as NSString).pathExtension
         return HStack(spacing: 5) {
             // 文件类型：主题专属语言图标（与文件树同一套），没有就 SF Symbol + 语言色
-            FileTypeIcon(ext: ext, size: 13)
+            if store.isFavorite(id) {
+                Image(systemName: "star.fill").font(.caption2).foregroundStyle(appAppearance.accent)
+            } else {
+                FileTypeIcon(ext: ext, size: 13)
+            }
             Button {
                 store.openNote(id)
             } label: {
@@ -360,6 +524,7 @@ struct EditorView: View {
                     .foregroundStyle(active ? Color.primary : Color.secondary)
             }
             .buttonStyle(.plain)
+            .help(id)
 
             if let label = FileTypeStyle.extensionLabel(for: id) {
                 Text(label)
@@ -386,6 +551,15 @@ struct EditorView: View {
         .padding(.vertical, 3)
         .background(active ? appAppearance.accent.opacity(0.14) : Color.clear, in: Capsule())
         .animation(tabSpring, value: active)
+        .contextMenu {
+            Button(store.isFavorite(id) ? _L("取消收藏", "Remove from Favorites") : _L("添加收藏", "Add to Favorites")) {
+                store.toggleFavorite(id)
+            }
+            Divider()
+            Button(_L("关闭标签页", "Close Tab")) { store.closeTab(id) }
+            Button(_L("关闭其他标签页", "Close Other Tabs")) { store.closeOtherTabs(keeping: id) }
+                .disabled(store.openTabs.count < 2)
+        }
     }
 
     // MARK: - 左：源码编辑器 / 右：预览
@@ -428,41 +602,52 @@ struct EditorView: View {
     }
 
     private var editorPane: some View {
-        MarkdownEditorView(
+        let revision = store.documentRevision
+        let noteID = store.loadedNoteID
+        return MarkdownEditorView(
             text: store.workingText,
             // 字体家族由主题决定；字号仍由用户滑杆控制。
             fontSize: CGFloat(editorFontSize),
             fontFamily: (appAppearance.pluginExperience == "letterpress" && !isCodeNote)
                 ? "songti"
                 : (appAppearance.codeFontFamily ?? "mono"),
-            onChange: { new in store.textChanged(new) },
+            onChange: { new in
+                store.acceptEdit(new, noteID: noteID, revision: revision)
+            },
             onLineChange: { line, col in
+                guard store.loadedNoteID == noteID, revision == store.documentRevision else { return }
                 currentLine = line
                 currentColumn = col
             },
             onImage: { data, ext in
-                guard let id = store.selectedNoteID else { return nil }
+                guard let id = noteID, id == store.loadedNoteID, revision == store.documentRevision else { return nil }
                 guard let rel = store.saveImage(data, ext: ext, noteID: id) else { return nil }
                 NotificationCenter.default.post(name: .assetsChanged, object: nil)
                 return rel
             },
             onAttachment: { data, name in
-                guard let id = store.selectedNoteID else { return nil }
+                guard let id = noteID, id == store.loadedNoteID, revision == store.documentRevision else { return nil }
                 guard let rel = store.saveAttachment(data, fileName: name, noteID: id) else { return nil }
                 NotificationCenter.default.post(name: .assetsChanged, object: nil)
                 return rel
             },
             onFileURL: { url in
                 // Finder 拖入/粘贴文件：复制入库（命名「日期-描述」）→ 素材面板同步刷新
-                guard store.selectedNoteID != nil, let rel = store.ingestAsset(from: url) else { return nil }
+                guard noteID != nil, noteID == store.loadedNoteID, revision == store.documentRevision, let rel = store.ingestAsset(from: url) else { return nil }
                 NotificationCenter.default.post(name: .assetsChanged, object: nil)
                 return rel
             },
-            fileExtension: Self.editorExtension(for: store.selectedNoteID),
+            onExcerpt: { selection, body in
+                guard noteID == store.loadedNoteID, revision == store.documentRevision else { return }
+                store.captureExcerpt(selection, body: body)
+            },
+            fileExtension: Self.editorExtension(for: noteID),
             revision: store.documentRevision,
+            documentID: store.loadedNoteID ?? "",
             fileURL: store.loadedNoteID.map { store.noteURL($0) },
             workspaceRoot: store.notesDir,
             spellCheck: editorSpellCheck,
+            positions: positions,
             textViewRef: $textViewRef
         )
         .overlay(alignment: .topTrailing) {
@@ -496,7 +681,7 @@ struct EditorView: View {
             basePath: basePath,
             fontScale: previewFontScale,
             dark: effectiveDark,
-            resetToken: store.selectedNoteID ?? "",
+            resetToken: store.loadedNoteID ?? "",
             theme: currentTheme.dataTheme,
             onOpenImage: { raw in
                 if let url = store.resolvedImageURL(for: raw) {
@@ -521,7 +706,7 @@ struct EditorView: View {
             onOpenFile: { url in
                 NSWorkspace.shared.open(url)
             },
-            headingTarget: nil,
+            followLine: followSection && effectiveMode == .split && renderMode == "md" ? currentLine : nil,
             imageCacheVersion: store.imageCacheVersion,
             imageRegistry: store.imageRegistry,
             imageRegistryVersion: store.imageRegistryVersion,
@@ -601,7 +786,11 @@ struct EditorView: View {
     }
 
     private func insertMarkdown(_ kind: InsertKind) {
-        guard let tv = textViewRef, let window = tv.window else { return }
+        guard let tv = textViewRef, let window = tv.window,
+              store.previewMedium == nil, effectiveMode != .preview,
+              !tv.hasMarkedText(), tv.string == store.workingText else { return }
+        let noteID = store.loadedNoteID
+        let revision = store.documentRevision
         window.makeFirstResponder(tv)
         let sel = tv.selectedRange()
         let selected = (tv.string as NSString).substring(with: sel)
@@ -625,7 +814,8 @@ struct EditorView: View {
             panel.allowsMultipleSelection = true
             panel.canChooseDirectories = false
             panel.allowedContentTypes = [] // 不限制：图片/PDF/文本/压缩包均可
-            guard panel.runModal() == .OK, store.selectedNoteID != nil else {
+            guard panel.runModal() == .OK, noteID != nil, store.loadedNoteID == noteID,
+                  store.documentRevision == revision else {
                 window.makeFirstResponder(tv)
                 return
             }
@@ -817,40 +1007,32 @@ struct EditorView: View {
     }
 
     private var statusBar: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             if let id = store.loadedNoteID {
-                Text("LF · \(Self.languageLabel(for: id))")
+                Text(Self.languageLabel(for: id))
                     .foregroundStyle(.tertiary)
                     .contentTransition(.opacity)
                     .animation(AppMotion.micro(reduceMotion), value: id)
             }
             if store.selectedNoteID != nil {
-                Text(_L("\(store.workingText.count) 字符", "\(store.workingText.count) characters"))
+                Text(_L("\(store.workingText.count) 字", "\(store.workingText.count) chars"))
                     .monospacedDigit()
                     .contentTransition(.numericText())
                     .animation(AppMotion.micro(reduceMotion), value: store.workingText.count)
-                Text(_L("行 \(currentLine) · 列 \(currentColumn + 1)", "Line \(currentLine) · Col \(currentColumn + 1)"))
+                    .help(_L("字符数", "Character count"))
+                Text("\(currentLine):\(currentColumn + 1)")
                     .monospacedDigit()
                     .contentTransition(.numericText())
                     .animation(AppMotion.micro(reduceMotion), value: currentLine * 10_000 + currentColumn)
-                Text(_L("共 \(store.workingText.split(separator: "\n").count + 1) 行", "\(store.workingText.split(separator: "\n").count + 1) lines total"))
-                    .monospacedDigit()
-                    .contentTransition(.numericText())
-                    .animation(AppMotion.micro(reduceMotion), value: store.workingText.split(separator: "\n").count)
+                    .help(_L("行:列", "Line:Column"))
             }
             if !clangdDiags.isEmpty {
-                Button {
-                    showDiagList = true
-                } label: {
-                    Text(_L("问题 \(clangdDiags.count)", "\(clangdDiags.count) problems"))
-                        .monospacedDigit()
-                        .foregroundStyle(clangdDiags.contains(where: { $0.severity == 1 }) ? .red : .orange)
-                        .contentTransition(.numericText())
-                }
-                .buttonStyle(.plain)
-                .popover(isPresented: $showDiagList, arrowEdge: .bottom) { diagPopover }
-                .help(_L("clangd 检出的错误 / 警告；点击查看并跳转",
-                         "Errors/warnings from clangd; click to view & jump"))
+                diagnosticBadge(severity: 1, symbol: "xmark.octagon.fill",
+                                count: clangdDiags.filter { $0.severity == 1 }.count,
+                                color: .red)
+                diagnosticBadge(severity: 2, symbol: "exclamationmark.triangle.fill",
+                                count: clangdDiags.filter { $0.severity == 2 }.count,
+                                color: .orange)
             }
             Spacer()
             saveState
@@ -870,6 +1052,28 @@ struct EditorView: View {
     }
 
     @ViewBuilder
+    private func diagnosticBadge(severity: Int, symbol: String, count: Int, color: Color) -> some View {
+        if count > 0 {
+            Button { showDiagList = true } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: symbol).font(.system(size: 9, weight: .bold))
+                    Text("\(count)")
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                }
+                .foregroundStyle(color)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(color.opacity(0.10), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $showDiagList, arrowEdge: .bottom) { diagPopover }
+            .help(severity == 1 ? _L("错误；点击查看并跳转", "Errors; click to inspect")
+                                : _L("警告；点击查看并跳转", "Warnings; click to inspect"))
+        }
+    }
+
+    @ViewBuilder
     private var saveState: some View {
         if store.conflictHandled {
             Button {
@@ -881,7 +1085,12 @@ struct EditorView: View {
             .foregroundStyle(.orange)
             Divider().frame(height: 10)
         }
-        if store.dirty {
+        if store.dirty, let error = store.saveError {
+            Button(_L("保存失败 · 重试", "Save failed · Retry")) { store.saveNow() }
+                .buttonStyle(.link)
+                .foregroundStyle(.red)
+                .help(error)
+        } else if store.dirty {
             Text(_LL("● 未保存", "● Unsaved")).foregroundStyle(.orange)
                 .transition(.opacity)
         } else if appAppearance.pluginExperience == "letterpress" {
@@ -891,9 +1100,8 @@ struct EditorView: View {
                     .scaleEffect(stampVisible ? 1 : 1.35)
                     .opacity(stampVisible ? 1 : 0)
                 Text(store.lastSavedAt.map {
-                    _L("落印 \($0.formatted(date: .omitted, time: .shortened))",
-                       "Sealed \($0.formatted(date: .omitted, time: .shortened))")
-                } ?? _L("落印", "Sealed"))
+                    $0.formatted(date: .omitted, time: .shortened)
+                } ?? _L("已就绪", "Ready"))
                     .monospacedDigit()
             }
             .onAppear { stampVisible = true }
@@ -919,10 +1127,14 @@ struct EditorView: View {
             Text(_LL("已保存", "Saved"))
                 .transition(.opacity)
         }
-        Button(_LL("版本", "Versions")) { showVersions = true }
-            .buttonStyle(.link)
-            .font(.caption)
+        Button { showVersions = true } label: {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 11))
+        }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
             .disabled(store.selectedNoteID == nil)
+            .help(_L("版本历史", "Version history"))
     }
 
     @State private var drawn = true
@@ -973,27 +1185,29 @@ struct LetterpressSeal: View {
 private struct InlineImageViewer: View {
     let url: URL
     @State private var zoomed = false
+    @State private var image: NSImage?
 
     var body: some View {
-        if let img = NSImage(contentsOf: url) {
-            ScrollView([.horizontal, .vertical], showsIndicators: true) {
-                Image(nsImage: img)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(minWidth: 320)
-                    .padding(20)
+        Group {
+            if let img = image {
+                ScrollView([.horizontal, .vertical], showsIndicators: true) {
+                    Image(nsImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(minWidth: 320)
+                        .padding(20)
+                }
+                .onTapGesture(count: 2) {
+                    zoomed = true
+                }
+                .sheet(isPresented: $zoomed) {
+                    ImageZoomView(url: url)
+                }
+            } else {
+                ProgressView().controlSize(.small)
             }
-            .onTapGesture(count: 2) {
-                zoomed = true
-            }
-            .sheet(isPresented: $zoomed) {
-                ImageZoomView(url: url)
-            }
-        } else {
-            Text(_L("图片加载失败：\(url.lastPathComponent)", "Failed to load image: \(url.lastPathComponent)"))
-                .foregroundStyle(.secondary)
-                .padding()
         }
+        .task(id: url) { image = await AssetThumbnail.image(for: url, maxPixel: 4096) }
     }
 }
 

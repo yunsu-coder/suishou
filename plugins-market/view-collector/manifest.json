@@ -2,23 +2,23 @@
   "id": "view-collector",
   "name": "素材采集",
   "nameEn": "Asset Collector",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "kind": "views",
-  "desc": "用一句话描述想要的素材，AI 解析成需求卡片、缺什么补什么，确认后从公开站点搜索候选；勾选才下载，图片入当前工作台素材库，视频保存为收藏条目",
-  "descEn": "Describe the assets you want; AI turns it into a requirement card, searches public sites after your confirmation, and only downloads what you check",
+  "desc": "粘贴网址、手动填写需求，或使用已配置的 AI 整理需求。勾选后将图片、视频或文章保存到当前工作台。",
+  "descEn": "Paste links, enter requirements manually or use a configured AI service. Save selected images, videos or articles to the workspace.",
   "features": [
-    "卡片式需求确认：类型/主题/用途/风格/数量，缺必填项高亮追问，确认后才开始",
-    "结果先以候选网格呈现，勾选哪些才下载哪些（不自动落地）",
-    "图片入 source/image（命名「日期-描述」）；视频保存为收藏条目（含封面与链接）",
-    "来源只搜公开图片/视频站点；只在当前工作台读写",
-    "颜色与字体全部取当前主题（四套主题自动适配）"
+    "识别每行一个网址，支持追加粘贴、去重和无效链接提示",
+    "链接导入不需要 AI。使用 AI 解析需求可能产生所配置服务的费用",
+    "视频有可下载直链时保存本地文件，无法下载时可保留收藏条目和封面",
+    "新采集的文件记录时间和可用来源。文章、小说保存为 Markdown 笔记",
+    "采集结束可查看本批素材，或加入已启用的灵感板"
   ],
   "featuresEn": [
-    "Card-style requirement check: type/subject/usage/style/count with required-field prompts",
-    "Candidates as a grid — only checked items are downloaded",
-    "Images go to source/image (named date-description); videos become favorite entries with cover and link",
-    "Public image/video sites only; current workspace only",
-    "All colors/fonts come from the active theme"
+    "Review one link per line with append, deduplication and validation",
+    "Link imports do not require AI. Configured AI services may charge for parsing requests",
+    "Save video files when available, otherwise keep a bookmark and available cover",
+    "Saved files retain collection time and available source information. Articles and novels become Markdown notes",
+    "Review the saved batch in the grid or open it in Inspiration Boards when enabled"
   ],
   "author": "随手社区",
   "main": "views.json",

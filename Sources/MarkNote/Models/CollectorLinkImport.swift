@@ -7,29 +7,40 @@ import Foundation
 /// 不绕过站点自身的登录 / 年龄 / 付费门槛，也不做平台批量爬取。
 enum CollectorLinkImport {
 
-    /// 解析一批链接 → 候选（返回失败原因，逐条报账）
-    @MainActor
-    static func candidates(from raw: String) async -> (items: [CollectCandidate], failures: [String]) {
-        var items: [CollectCandidate] = []
-        var failures: [String] = []
-        for line in raw.split(separator: "\n") {
+    static func parseLinks(_ raw: String) -> (urls: [URL], invalid: [String]) {
+        var seen = Set<URL>()
+        var urls: [URL] = []
+        var invalid: [String] = []
+        for line in raw.split(whereSeparator: \.isNewline) {
             let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
             guard let url = URL(string: text), let scheme = url.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https" else {
-                failures.append(_L("\(text.prefix(40))：不是有效的 http(s) 链接", "\(text.prefix(40)): not an http(s) link"))
+                  ["http", "https"].contains(scheme), let host = url.host, !host.isEmpty else {
+                invalid.append(text)
                 continue
             }
-            if let c = await candidate(for: url) {
-                items.append(c)
+            if seen.insert(url).inserted { urls.append(url) }
+        }
+        return (urls, invalid)
+    }
+
+    @MainActor
+    static func candidates(from raw: String) async -> (items: [CollectCandidate], failures: [String]) {
+        let parsed = parseLinks(raw)
+        var failures = parsed.invalid.map {
+            _L("\($0.prefix(40))：不是有效的网页链接", "\($0.prefix(40)): not a valid web link")
+        }
+        var items: [CollectCandidate] = []
+        for url in parsed.urls {
+            guard !Task.isCancelled else { break }
+            if let item = await candidate(for: url) {
+                items.append(item)
             } else {
-                failures.append(_L("\(url.host ?? "?")：没能从这页里找到可下载的图片或视频（需要登录的请先在「站点账号」里登录）",
-                                   "\(url.host ?? "?"): no downloadable media found"))
+                failures.append(_L("\(url.host ?? "?")：未找到可采集的素材",
+                                   "\(url.host ?? "?"): no media found"))
             }
         }
-        // 同一条链接只留一个
-        var seen = Set<String>()
-        return (items.filter { seen.insert($0.pageURL?.absoluteString ?? $0.id).inserted }, failures)
+        return (items, failures)
     }
 
     /// 单条链接 → 候选。图片/视频直链直接判断；网页则抓页面找 og:video / og:image。
