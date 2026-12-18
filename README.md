@@ -1,5 +1,7 @@
 # 随手 MarkNote · macOS 原生 Markdown 笔记
 
+![随手 MarkNote · Local-first Markdown notes](docs/showcase/social.jpg)
+
 **简体中文** · [English](README.en.md) · [下载 macOS 版](https://github.com/yunsu-coder/suishou/releases/latest) · [查看示例](docs/showcase/README.md) · [反馈问题](https://github.com/yunsu-coder/suishou/issues)
 
 随手把一个普通文件夹变成写作工作台。打开已有的 Markdown 笔记，在左边写、右边预览。读到一句好文字，按 **⌘⇧E** 摘到灵感板，和参考图、批注排在一起，再生成一篇新笔记。
@@ -16,8 +18,8 @@
 
 | 你想做什么 | 从这里开始 |
 | --- | --- |
-| 直接安装，体验 Markdown 编辑和预览 | 前往 [Releases](https://github.com/yunsu-coder/suishou/releases/latest)，下载 DMG |
-| 使用灵感板、原文摘录和拼图 | 按下方步骤构建 `main` 分支。已发布的 [v2.1.0](https://github.com/yunsu-coder/suishou/releases/tag/v2.1.0) 早于这些功能 |
+| 直接安装 | [下载 v2.2.0 DMG](https://github.com/yunsu-coder/suishou/releases/download/v2.2.0/MarkNote-2.2.0-arm64.dmg) · Apple 芯片 · macOS 14+ · 临时签名，未经 Apple 公证 |
+| 使用灵感板、原文摘录和拼图 | v2.2.0 已内置这些功能。将随手拖入「应用程序」，打开笔记后从拼图菜单开始 |
 | 先看看实际效果 | 浏览[《黄昏来信》图文示例](docs/showcase/README.md)，无需安装 |
 
 ### 从源码运行

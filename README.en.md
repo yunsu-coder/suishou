@@ -1,5 +1,7 @@
 # MarkNote (随手) · Native Markdown notes for macOS
 
+![随手 MarkNote · Local-first Markdown notes](docs/showcase/social.jpg)
+
 [简体中文](README.md) · **English** · [Download for Mac](https://github.com/yunsu-coder/suishou/releases/latest) · [See a real example](docs/showcase/README.md) · [Issues](https://github.com/yunsu-coder/suishou/issues)
 
 Open a folder of Markdown files and start writing. MarkNote pairs a native editor with an offline preview. Collect passages and visual references on an inspiration board, add your own comments, then turn the board into a new Markdown note or a shareable collage.
@@ -10,7 +12,7 @@ Open a folder of Markdown files and start writing. MarkNote pairs a native edito
 
 ## Get started
 
-For the packaged app, download the DMG from [Releases](https://github.com/yunsu-coder/suishou/releases/latest). The [v2.1.0 release](https://github.com/yunsu-coder/suishou/releases/tag/v2.1.0) predates inspiration boards, excerpt capture and collage export. Build `main` for those features.
+[Download v2.2.0 for Apple silicon](https://github.com/yunsu-coder/suishou/releases/download/v2.2.0/MarkNote-2.2.0-arm64.dmg) · macOS 14+. Drag MarkNote into Applications. The app includes inspiration boards, excerpts and collage export. It is ad-hoc signed and has not been notarized by Apple.
 
 With Git, Xcode and the Swift toolchain installed, run the following commands.
 
