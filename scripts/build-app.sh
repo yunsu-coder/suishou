@@ -4,13 +4,31 @@
 set -e
 cd "$(dirname "$0")/.."
 
+# Only inputs to the packaged app matter. Ignore local screenshots, test fixtures and documentation.
+source_hash() (
+  set -o pipefail
+  git ls-files -co --exclude-standard -z -- Package.swift Package.resolved Sources/MarkNote vendor/SwiftTerm scripts/build-app.sh scripts/make-icon.swift |
+    while IFS= read -r -d '' path; do
+      if [ -f "$path" ]; then printf '%s\0' "$path"; fi
+    done | xargs -0 shasum -a 256 | shasum -a 256 | cut -d ' ' -f 1
+)
+SOURCE_HASH="$(source_hash)" || SOURCE_HASH=""
+if [ "${1:-}" = "--fingerprint" ]; then
+  [ -n "$SOURCE_HASH" ] || exit 1
+  echo "$SOURCE_HASH"
+  exit 0
+fi
+
 echo "==> swift build -c release"
 swift build -c release
 
 BIN=".build/release/MarkNote"
 APP="build/随手.app"
 if [ "${1:-}" = "--preview" ]; then
-  APP="build/随手优化版.app"
+  mkdir -p build "$HOME/Applications"
+  STAGE="$(mktemp -d build/.preview.XXXXXX)"
+  APP="$STAGE/随手优化版.app"
+  trap 'rm -rf "$STAGE"' EXIT
 fi
 
 rm -rf "$APP"
@@ -29,8 +47,8 @@ cat > "$APP/Contents/Info.plist" << 'PLIST'
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleLocalizations</key>
   <array><string>en</string><string>zh-Hans</string></array>
-  <key>CFBundleVersion</key><string>2.1</string>
-  <key>CFBundleShortVersionString</key><string>2.1.0</string>
+  <key>CFBundleVersion</key><string>2.2</string>
+  <key>CFBundleShortVersionString</key><string>2.2.0</string>
   <key>CFBundleExecutable</key><string>MarkNote</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
@@ -95,11 +113,18 @@ done
 rm -rf "$APP/Contents/Resources/Resources"
 cp -R Sources/MarkNote/Resources "$APP/Contents/Resources/Resources" 2>/dev/null || true
 
+# Public builds omit the local checkout path and never install over a running copy.
+if [ "${1:-}" = "--package" ]; then
+  codesign --force --deep --sign - "$APP"
+  codesign --verify --deep --strict "$APP"
+  exit 0
+fi
+
 # ── 构建信息（App 内「检查更新（本地仓库）」用：提交号 / 构建时间 / 仓库路径） ──
 GIT_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 if [ -n "$(git status --porcelain 2>/dev/null)" ]; then DIRTY=true; else DIRTY=false; fi
 cat > "$APP/Contents/Resources/build-info.json" << INFO
-{"gitSHA":"$GIT_SHA","builtAt":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","dirty":$DIRTY,"repoPath":"$(pwd)"}
+{"gitSHA":"$GIT_SHA","sourceHash":"$SOURCE_HASH","builtAt":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","dirty":$DIRTY,"repoPath":"$(pwd)"}
 INFO
 
 # ── 签名（ad-hoc，本机直接运行） ──
@@ -109,7 +134,30 @@ if [ "${1:-}" = "--preview" ]; then
   /usr/libexec/PlistBuddy -c "Delete :CFBundleDocumentTypes" "$APP/Contents/Info.plist"
   codesign --force --deep --sign - "$APP"
   codesign --verify --deep --strict "$APP"
-  echo "==> $APP"
+  # Keep the previous bundle in place until the new copy is complete and signed.
+  install_preview() {
+    local target="$1" temp
+    if [ -e "$target" ] || [ -L "$target" ]; then
+      if [ -L "$target" ] || [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$target/Contents/Info.plist" 2>/dev/null)" != com.gzhysu.marknote.preview ]; then
+        echo "无法更新同名的其他应用：$target" >&2
+        return 1
+      fi
+    fi
+    temp="$(mktemp -d "$(dirname "$target")/.marknote.XXXXXX")"
+    if ! ditto "$APP" "$temp/new.app" || ! codesign --verify --deep --strict "$temp/new.app"; then
+      rm -rf "$temp"
+      return 1
+    fi
+    if [ -e "$target" ]; then mv "$target" "$temp/previous.app"; fi
+    if ! mv "$temp/new.app" "$target"; then
+      if [ -d "$temp/previous.app" ]; then mv "$temp/previous.app" "$target"; fi
+      return 1
+    fi
+    rm -rf "$temp"
+    echo "==> $target"
+  }
+  install_preview "build/随手优化版.app"
+  install_preview "$HOME/Applications/随手优化版.app"
   exit 0
 fi
 codesign --force --deep --sign - "$APP"

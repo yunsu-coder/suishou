@@ -19,4 +19,15 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertTrue(script.contains("./scripts/build-app.sh"))
         XCTAssertTrue(script.contains("open \"/Applications/随手.app\""))
     }
+
+    func testPreviewBuildAndReadyRestart() {
+        let repo = URL(fileURLWithPath: "/tmp/Notes Demo")
+        let path = "/tmp/随手优化版.app"
+        let build = AppUpdater.updateScriptText(repo: repo, appPath: path, preview: true)
+        XCTAssertTrue(build.contains("./scripts/build-app.sh --preview"))
+        XCTAssertTrue(build.contains("/Applications/随手优化版.app"))
+        let restart = AppUpdater.updateScriptText(repo: repo, appPath: path, preview: true, reopenOnly: true)
+        XCTAssertFalse(restart.contains("build-app.sh"))
+        XCTAssertTrue(restart.contains("kill -0"))
+    }
 }

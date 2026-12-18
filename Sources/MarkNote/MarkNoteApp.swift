@@ -148,6 +148,7 @@ struct MarkNoteApp: App {
             let first = Locale.preferredLanguages.first ?? "en"
             UserDefaults.standard.set([first.hasPrefix("zh") ? "zh-Hans" : "en"], forKey: "AppleLanguages")
         }
+        _ = AppUpdater.runningInfo
         let store = NotesStore()
         _store = State(initialValue: store)
         appDelegate.store = store
@@ -585,6 +586,7 @@ struct MarkNoteApp: App {
                 Button(_LL("检查更新（本地仓库）…", "Check for Updates (Local Repo)…")) {
                     NotificationCenter.default.post(name: .checkUpdateRequested, object: nil)
                 }
+                .keyboardShortcut("r", modifiers: [.command, .option])
                 .keyboardShortcut("u", modifiers: [.command, .shift])
             }
 

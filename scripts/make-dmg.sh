@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
 # 打包 随手.dmg(含 build/随手.app)
-# 用法: ./scripts/make-dmg.sh [版本号, 默认 2.1.0]
+# 用法: ./scripts/make-dmg.sh [版本号, 默认 2.2.0]
 set -e
 cd "$(dirname "$0")/.."
 
-VERSION="${1:-2.1.0}"
+VERSION="${1:-2.2.0}"
 BUILD_DIR="build/dmg"
 APP="build/随手.app"
 
-# 前置:构建 app
-if [ ! -d "$APP" ]; then
-  echo "==> 未找到 $APP,先执行 build-app.sh";
-  ./scripts/build-app.sh
-fi
+./scripts/build-app.sh --package
+actual="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+[[ "$actual" == "$VERSION" ]] || { echo "Version mismatch: $actual vs $VERSION"; exit 1; }
 
 rm -rf "$BUILD_DIR"; mkdir -p "$BUILD_DIR"
 echo "==> 拷贝 app 到 dmg 目录"

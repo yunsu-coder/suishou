@@ -590,14 +590,20 @@ struct ContentView: View {
 
     /// 手动更新：比对本地仓库与当前构建；有更新就退出 → 后台重建 → 自动重启
     private func handleManualUpdate() {
+        guard store.flush() else {
+            store.showStatus(_L("笔记未保存，已暂停更新", "Note not saved. Update paused."))
+            return
+        }
         switch AppUpdater.checkAndUpdate() {
         case .upToDate(let sha):
             store.showStatus(_L("已是最新（\(sha)）", "Up to date (\(sha))"))
+        case .relaunching:
+            store.showStatus(_L("新版已就绪，正在重新打开…", "Update ready. Reopening…"))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { if store.flush() { NSApp.terminate(nil) } }
         case .updating(let from, let to):
             store.showStatus(_L("发现新构建（\(from) → \(to)）：退出后在后台重建，完成后自动重启",
                                 "New build found (\(from) → \(to)): rebuilding in background, relaunching when done"))
-            store.flush()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { NSApp.terminate(nil) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { if store.flush() { NSApp.terminate(nil) } }
         case .notConfigured(let why), .failed(let why):
             store.showStatus(why)
         }
