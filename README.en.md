@@ -1,132 +1,77 @@
-# MarkNote (随手)
+# MarkNote (随手) · Native Markdown notes for macOS
 
-[中文](README.md) | **English**
+[简体中文](README.md) · **English** · [Download for Mac](https://github.com/yunsu-coder/suishou/releases/latest) · [See a real example](docs/showcase/README.md) · [Issues](https://github.com/yunsu-coder/suishou/issues)
 
-_A macOS Markdown notes editor / local-first note-taking app. Files are the storage; a reviewed theme system, a workspace-scoped asset library, and an optional AI assistant (bring your own API key). SwiftUI, offline-first._
+Open a folder of Markdown files and start writing. MarkNote pairs a native editor with an offline preview. Collect passages and visual references on an inspiration board, add your own comments, then turn the board into a new Markdown note or a shareable collage.
 
-A Markdown notes editor for macOS, built with SwiftUI + AppKit. The core idea: keep notes as plain files and avoid proprietary formats as much as possible.
+![MarkNote on macOS with the file browser, Markdown source and rendered preview side by side](docs/showcase/editor.jpg)
 
-> Internal codename: MarkNote. Product name in Chinese: 随手 ("as you go").
+**macOS 14+** · **SwiftUI and AppKit** · **Local files** · **Optional AI**
 
-## Design
+## Get started
 
-- **Notes are files**: a workspace is just a folder; each note is a `.md` or text file. Switch editors, back up, migrate, or put it in git — it all just works
-- **Workspaces are environments**: every workspace is fully isolated (assets, card wall and indexes only cover the current workspace); the only cross-workspace flow is explicit checkbox import — no auto-sync
-- **Asset library**: images / videos / audio / documents are organized under `source/` by type; dropping or pasting files auto-imports them (named `date-description`); reference counts, unused filter, move-to-Trash deletion and cross-workspace import included
-- **Trim to what you need**: write → view → save is the core. Line numbers, current-line highlight, bracket match, smart code editing, export — each has its own switch in Settings
-- **AI assistant (optional)**: docked AI panel with `@filename` file references, file read/write agent, conversation history, and summarize-to-note. **Bring your own API key** (Settings → Model Service); nothing is bundled
+For the packaged app, download the DMG from [Releases](https://github.com/yunsu-coder/suishou/releases/latest). The [v2.1.0 release](https://github.com/yunsu-coder/suishou/releases/tag/v2.1.0) predates inspiration boards, excerpt capture and collage export. Build `main` for those features.
 
-## Interface
-
-- Tab bar sits at the same height as the window traffic lights; click to switch, × to close; the window title follows the active tab
-- Left side: Workspace / Plugin Market / Settings (bottom)
-- Editor is built on NSTextView; preview is a single WKWebView rendering markdown-it, KaTeX, Mermaid and highlight.js offline
-- 33 kinds of editor syntax highlighting (headings/lists/tables/math/media refs/multi-level numbering `1.1.1`…); **preview and editor share the same theme syntax palette**
-- Reading focus mode (`⌘⇧R`): hides sidebar / tab bar / status bar for full-width immersion; `Esc` or start typing to exit, or move the mouse to the top edge for the exit bar
-- Chinese / English / Follow System; switching language takes effect after restart (same as VS Code)
-
-## Themes
-
-Theme packs (global UI + preview palette) pass a hard quality gate: dedicated fonts, semantic icons, easter eggs, motion, contrast and size must all qualify before entering the market. Four available:
-
-| Theme | Style |
-| --- | --- |
-| Misty Teal | Paper-light with celadon accent, botanical icons and blossom easter egg |
-| Sumi Paper | Xuan paper texture with cinnabar accents |
-| Bubble Pop | Pixel candy style with dedicated pixel fonts and icons |
-| Forest Night | Dark, deep-green forest |
-
-## Plugins
-
-Plugins are declarative (manifest + data files, no arbitrary user code executed); enabled/disabled in the Plugin Market. The market now keeps only two categories:
-
-| Category | Contents |
-| --- | --- |
-| Theme packs | See the Themes section above (four, human-reviewed) |
-| View plugins | **Card Wall**: notes as day-grouped cards with all/starred/todo filters and todo-progress badges; **Asset Grid**: thumbnail grid, search, unused filter, drag-to-insert, cross-workspace import; **Flowchart**: shapes, drag-to-connect, text/groups, auto numbering, styling, PNG export |
-
-Render enhancements (callouts, tabs, timeline, keycaps, badges, image cards, code copy, …) are built in now and no longer need plugins. Plugin locations: workspace `.plugins/<id>/` or `~/Library/Application Support/MarkNote/plugins/<id>/`. See `docs/05-内置插件库.md` for details.
-
-## Asset library
-
-- Drop files onto the window or paste with `⌘V` → they are copied into `source/<type>/` and named `date-description`; text/note files still go through "import as note"
-- Drag from the asset panel into the editor: images inline, video/audio as embedded players (with first-frame thumbnail and duration), other files as attachment cards; it inserts exactly where you drop
-- Search, unused-filter and reference counts in the panel; deletion moves to Trash with a "referenced by N notes" warning
-- Cross-workspace import is checkbox-based copy; the source workspace stays read-only
-
-## Run
+With Git, Xcode and the Swift toolchain installed, run the following commands.
 
 ```bash
-swift run               # develop
-./scripts/build-app.sh  # package build/随手.app
-open build/随手.app
+git clone https://github.com/yunsu-coder/suishou.git
+cd suishou
+./scripts/build-app.sh --preview
+open "build/随手优化版.app"
 ```
 
-> If your workspace lives on the Desktop, macOS asks for Desktop access permission on first launch; moving the app to /Applications avoids this.
+Press **⌘⇧O** to choose a workspace folder. Open your current Markdown collection or start with an empty folder and press **⌘N**. To try the board workflow, open the puzzle-piece menu, choose **Manage Plugins** and enable **Inspiration Boards**, **Asset Grid** and **Asset Collector**.
+
+To update a clean checkout, run `git pull --ff-only` and repeat the preview build. Quit the previous app before opening the new build. On builds that offer **⌥⌘R**, the in-app updater checks the local checkout, including uncommitted source changes. Fetch changes from GitHub separately.
+
+## From reading to writing
+
+<img align="right" src="docs/showcase/board-export.jpg" width="220" alt="A Letter at Dusk, a collage exported by MarkNote">
+
+1. **Capture a passage.** Choose a board, return to the editor, select text and press **⌘⇧E**. Your annotation stays separate from the quoted words. Jump back to the original when you need context.
+2. **Collect references.** Import local files, paste screenshots or review web links. The collector shows candidates before you save them. Some sites require login or restrict downloads.
+3. **Organize a scene.** Filter by tags or favorites and send a selection to the board. Drag card numbers to reorder them. Insert Markdown text cards between images.
+4. **Publish.** Generate a note, copy Markdown or export a portable folder with `index.md` and the original files in `assets/`. For a visual summary, arrange up to nine images in a 1280 × 1600 PNG.
+
+<br clear="right">
+
+[See the exported collage and corresponding Markdown](docs/showcase/README.md)
+
+## Editor and tools
+
+- Switch between editing, split view and preview. Use the heading outline for longer documents and focus mode for reading.
+- Render tables, tasks, footnotes, callouts, math with KaTeX, diagrams with Mermaid and highlighted code blocks offline.
+- Browse notes on a card wall, draw flowcharts, use templates or open a terminal backed by [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm).
+- Configure your own API key in Settings for AI assistance. Check what you send to the provider and its pricing. Local writing, preview and boards work without AI.
 
 ## Shortcuts
 
 | Shortcut | Action |
 | --- | --- |
-| `⌘N` | New note |
-| `⌘S` | Save now |
-| `⌥⌘⌫` | Move selected files to Trash |
-| `⌘1/2/3` | Editor only / Split / Preview only |
-| `⌘⇧I` | Import files; `⌘⇧O` switch workspace |
-| `⌥⌘↑/↓` | Previous / next note |
-| `⌘,` | Settings (language / theme / font size / zoom) |
-| `⇧⌘A` / `⌥⌘A` | Toggle AI panel |
-| `⌘P` | Quick open (title search) |
-| `⌃⇧P` | Command palette |
-| `⌘F` / `⇧⌘F` | Find / Replace |
-| `⌘⇧R` | Reading focus mode (full-width; press again or Esc to exit) |
-| `⌘W` | Close current tab |
-| `⌃+scroll` | Layered zoom (editor=font, preview=text, otherwise=window) |
-| `⌘B` | Show / hide explorer |
+| `⌘N` / `⌘S` | New file / Save |
+| `⌘P` | Quick open |
+| `⌘⇧P` or `⌃⇧P` | Command palette |
+| `⌘⇧O` | Switch workspace |
+| `⌘1` / `⌘2` / `⌘3` | Edit / Split / Preview |
+| `⌘F` / `⌘⇧F` | Find / Replace |
+| `⌘⇧R` | Reading focus |
+| `⌘⇧M` | Asset panel |
+| `⌘⇧E` | Capture selection in the active board |
+| `⌘↩` | Create a note from a board |
+| `⌘J` | Terminal |
+| `⌥⌘A` | AI panel |
 
-Help → Keyboard Shortcuts… for the full list.
+In the asset grid, select an image and press **Space** to preview it. Use the arrow keys to browse, **F** to toggle a favorite and **Esc** to close.
 
-## Markdown support
+## Backups and portability
 
-- Callout: `::: tip|note|warning|danger|info|details`
-- Footnotes, task lists, `==mark==`, `~sub~`, `^sup^`, `++underline++`
-- KaTeX math, Mermaid diagrams, code highlighting
-- Tables (GFM), multi-level numbering `1.` / `1.1` / `1.1.1` (preview indents by level)
-- Images: paste/drag into the asset library; short refs like `![caption](img/file.png)` in notes
-- Video / audio: dragging from the asset panel generates `<video>` / `<audio>` embedded players
-- Attachment cards: `@[filename](relative/path)` renders as a card in preview, click to open
+Back up the entire workspace, including hidden files. Notes are plain files. The `source/` folder holds originals, `.asset-library.json` stores tags, favorites and source metadata, `.asset-order.json` stores custom ordering, and `.inspiration-boards.json` holds board layouts, annotations and captured passages. Deleting a source note does not remove its copied excerpts.
 
-## Tech notes
+Moving files in Finder can break references. The app resolves `img/` to `source/image/`. Use **Export Originals** when sharing a board with other Markdown tools. Review source information and private content before sharing.
 
-| Component | Approach |
-| --- | --- |
-| Editing | NSTextView (NSViewRepresentable) + LineNumberRulerView |
-| Preview | Single WKWebView + offline pipeline (markdown-it/KaTeX/Mermaid/hljs) |
-| Data | Direct file writes (.atomic) + external-change watcher + conflict handling |
-| Versions | Auto snapshot before each save (10 kept) |
-| AI | DeepSeek streaming SSE, tool-calling file agent, chat history on disk |
-| i18n | `_L(zh, en)` dual strings; system menus follow app language |
+## Development and feedback
 
-## Structure
+Use `swift run` for development. The [app source](Sources/MarkNote/), [plugin library](plugins-market/), [tests](Tests/MarkNoteTests/) and [build script](scripts/build-app.sh) are in this repository. Running the build script without `--preview` installs the regular app and registers Markdown file associations.
 
-```
-note/
-├── Package.swift                 # SPM executable target (macOS 14+)
-├── Sources/MarkNote/
-│   ├── MarkNoteApp.swift         # @main + menus/language
-│   ├── Models/                   # Note/AIExpert/Plugin/FeatureModules/L10n...
-│   ├── Store/                    # NotesStore/PluginManager/Workspace/WorkspaceAgent
-│   ├── Editor/                   # NSTextView/line numbers/highlighting
-│   ├── Views/                    # Sidebar/editor/preview/AI panel/market/settings
-│   └── Resources/                # preview pipeline + vendor (offline)
-├── Tests/MarkNoteTests/          # tests
-├── plugins-market/               # plugin library (4 theme packs + view plugins)
-├── scripts/build-app.sh          # package .app
-└── docs/                         # plugin/theme rules, launch posts
-```
-
-## Roadmap
-
-- Remote plugin install/update channel; plugin "command form" extension point (selected text → actions)
-- More themes (dark variants)
-- Mobile / cloud sync (not started)
+[Report a problem](https://github.com/yunsu-coder/suishou/issues/new) with the macOS version, app version or commit, steps to reproduce and expected behavior. Remove personal notes and credentials from examples. If MarkNote helps you write, a star or a link to the [example](docs/showcase/README.md) helps other writers find it.
